@@ -1,0 +1,9 @@
+name: plugins-gpl-check
+on: [push, pull_request]
+jobs:
+  validate-manifest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m json.tool cmake/package-licenses.json >/dev/null
+      - run: python3 -m py_compile scripts/fetch_third_party_full.py

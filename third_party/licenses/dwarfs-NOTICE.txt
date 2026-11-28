@@ -1,0 +1,16 @@
+Dwarfs Backend Plugin Notice (plugins/dwarfs-backend.dll)
+
+Engineering fact notice (does not constitute legal advice):
+- Package Mode Inclusion: `full` build mode only (excluded in `mit-only` builds).
+- Component: `plugins/dwarfs-backend.dll` links only `vfsbridge` and loads an
+  external `dwarfs.dll` section reader via `LoadLibraryW(L"dwarfs.dll")` at
+  runtime through the Dwarfs C ABI.
+- Default Distribution: The default `full` package does NOT bundle `dwarfs.dll`
+  unless built/installed with `-DUNIONFS_DWARFS_SECTION_READER_DLL=<path>`.
+- License: DwarFS / `dwarfs.dll` is licensed under GPL-3.0-or-later
+  (https://github.com/mhx/dwarfs), with multiple third-party runtime dependencies
+  (e.g., Boost, OpenSSL, fmt, xxHash, brotli, lz4, xz, zstd) when `dwarfs.dll`
+  and its recursive PE closure are packaged.
+- When redistributing `plugins/dwarfs-backend.dll` together with `dwarfs.dll`,
+  ensure corresponding source code availability, GPLv3 text, and all runtime
+  dependency notices are reviewed and included.

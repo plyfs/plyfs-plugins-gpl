@@ -1,0 +1,15 @@
+WinFsp Frontend Plugin Notice (plugins/winfsp-frontend.dll)
+
+Engineering fact notice (does not constitute legal advice):
+- Package Mode Inclusion: `full` build mode only (excluded in `mit-only` builds).
+- Component: `plugins/winfsp-frontend.dll` links against the external WinFsp
+  import library (`winfsp-x64.lib`). The WinFsp user-mode driver and runtime DLL
+  (`winfsp-x64.dll`) are NOT bundled in the FastFS archive and are required on
+  the target system only when using the WinFsp frontend.
+- License: GNU General Public License v3 (GPLv3) with the WinFsp FLOSS
+  Exception, or a separate WinFsp commercial license.
+- Full upstream license text bundled alongside this notice in `winfsp-License.txt`
+  (copied from the WinFsp SDK used at build/install time).
+- Upstream project & source code: https://github.com/winfsp/winfsp (https://winfsp.dev/)
+- Copyright (C) Bill Zissimopoulos. Commercial licensing inquiries should be
+  directed to the WinFsp copyright holder.

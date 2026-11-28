@@ -1,0 +1,1367 @@
+/**
+ * @file winfsp_adapter.cpp
+ *
+ * WinFsp 适配器实现。
+ *
+ * 将 OverlayFs 的语义通过 WinFsp 原生 FSP_FILE_SYSTEM_INTERFACE 暴露为
+ * Windows 文件系统。
+ *
+ * 架构：
+ *   FSP_FILE_SYSTEM → UserContext = OverlayFsContext
+ *   PFileContext     = OverlayFileContext* (per open file state)
+ *
+ * 每个回调中：
+ *   1. 从 FileSystem->UserContext 获取 OverlayFs
+ *   2. 查找/创建对应的 OverlayFileContext
+ *   3. 调用 OverlayFs 或直接操作 Backend
+ */
+
+// IMPORTANT: Include windows.h BEFORE winfsp.h so we can undef the
+// _ReadWriteBarrier macro that conflicts with WinFsp's function declaration.
+#include <windows.h>
+#ifdef _ReadWriteBarrier
+#undef _ReadWriteBarrier
+#endif
+
+#include "winfsp_adapter.h"
+#include "../../vfsbridge/vfsbridge.h"
+#include "../../runtime/mount_plan/format_probe.h"
+#include <strsafe.h>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <memory>
+#include <algorithm>
+#include <vector>
+#include <unordered_map>
+#include <mutex>
+
+// A11 独立诊断构建启用；默认构建不产生记录或求值参数，不改变 callback 返回。
+#ifdef FASTFS_WINFSP_DIRECTORY_DIAGNOSTICS
+#include <cstdio>
+static void trace_directory_callback(const char *event, const std::wstring &path,
+                                     int rc = 0, unsigned long status = 0,
+                                     unsigned options = 0, unsigned access = 0,
+                                     size_t sd_size = 0) {
+    static const char digits[] = "0123456789abcdef";
+    std::string encoded;
+    for (wchar_t unit : path) {
+        for (int shift = 12; shift >= 0; shift -= 4)
+            encoded += digits[(static_cast<unsigned>(unit) >> shift) & 15];
+    }
+    fprintf(stderr, "[SL7-A11]{\"event\":\"%s\",\"tick_ms\":%llu,\"thread\":%lu,"
+            "\"path_utf16_hex\":\"%s\",\"rc\":%d,\"status\":%lu,"
+            "\"options\":%u,\"access\":%u,\"sd_size\":%zu}\n",
+            event, static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(),
+            encoded.c_str(), rc, status, options, access, sd_size);
+    fflush(stderr);
+}
+#else
+#define trace_directory_callback(...) ((void)0)
+#endif
+
+/* ================================================================ */
+/*  Metadata cache（Lower 层 stat 缓存）                            */
+/*  弥补 Windows 无 dentry cache：Lower（dwarfs）只读不变，           */
+/*  重复 stat 命中缓存避免后端 CreateFileW 往返。                    */
+/*  COW/whiteout/rename 时经 invalidate_lower_cache() 失效。        */
+/* ================================================================ */
+
+static std::unordered_map<std::wstring, FileStat> g_lower_meta_cache;
+static std::mutex g_meta_mutex;
+
+static void invalidate_lower_cache(const std::wstring &path) {
+    std::lock_guard<std::mutex> lk(g_meta_mutex);
+    g_lower_meta_cache.erase(path);
+}
+
+/* ================================================================ */
+/*  Error / path helpers                                            */
+/* ================================================================ */
+
+/// Convert GetLastError() to NTSTATUS
+static inline NTSTATUS ntstatus_from_win32(DWORD err) {
+    return FspNtStatusFromWin32(err);
+}
+
+/// Get OverlayFs from FSP_FILE_SYSTEM
+static inline OverlayFs *get_overlay(FSP_FILE_SYSTEM *fs) {
+    return ((OverlayFsContext *)fs->UserContext)->overlay.get();
+}
+
+static void notify_view(FSP_FILE_SYSTEM *fs, ViewChangeKind kind,
+                        const std::wstring &path) {
+    OverlayFsNotifyChange(fs, ViewChange{kind, path, 0});
+}
+
+static void notify_mutation(FSP_FILE_SYSTEM *fs, ViewMutationKind kind,
+                            ViewMutationScope scope, const std::wstring &path,
+                            ViewMutationScope dst_scope = ViewMutationScope::Path,
+                            const std::wstring &dst_path = L"") {
+    if (!fs || !fs->UserContext || path.empty()) return;
+    if (kind == ViewMutationKind::Renamed && dst_path.empty()) return;
+    auto *ctx = (OverlayFsContext *)fs->UserContext;
+    auto disp = ctx->mutation_dispatcher;
+    if (!disp) return;
+    ViewMutation ev{kind, scope, path};
+    if (kind == ViewMutationKind::Renamed) {
+        ev.destination_scope = dst_scope;
+        ev.destination_path = dst_path;
+    }
+    disp->publish(ev);
+}
+
+/// Get relative path from absolute NT path (strip volume prefix if any)
+static std::wstring relative_path(FSP_FILE_SYSTEM *fs, PWSTR abs_path) {
+    OverlayFsContext *ctx = (OverlayFsContext *)fs->UserContext;
+
+    // If there's a volume prefix, strip it
+    if (!ctx->volume_prefix.empty()) {
+        size_t plen = ctx->volume_prefix.size();
+        if (wcsncmp(abs_path, ctx->volume_prefix.c_str(), plen) == 0) {
+            PWSTR rel = abs_path + plen;
+            if (*rel == L'\\') rel++;
+            return rel;
+        }
+    }
+
+    // Otherwise, strip leading backslash
+    PWSTR p = abs_path;
+    if (*p == L'\\') p++;
+    return p;
+}
+
+/* ================================================================ */
+/*  FileInfo helper                                                 */
+/* ================================================================ */
+
+/// 获取宽松安全描述符：从 upper 根目录复制真实 NTFS SD（owner = 挂载用户，
+/// DACL 允许其完全访问）。这是 WinFsp passthrough 的做法——内核 100% 接受。
+/// 结果 self-relative 格式，进程生命周期内静态缓存（upper 根目录不变）。
+/// 实际授权由 overlay 语义控制（写 lower 文件 = copy-up 到 upper）。
+static bool build_allow_all_sd(OverlayFs *ovl, UINT8 *buf, SIZE_T buf_size,
+                               SIZE_T *out_size) {
+    // 取当前用户 SID（与 memfs 的 SD 生成方式一致）
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+        return false;
+    alignas(8) UINT8 user_sid_buf[SECURITY_MAX_SID_SIZE];
+    DWORD token_info_len = 0;
+    GetTokenInformation(tok, TokenUser, user_sid_buf, sizeof(user_sid_buf), &token_info_len);
+    CloseHandle(tok);
+    if (token_info_len < sizeof(TOKEN_USER))
+        return false;
+    PSID user_sid = ((PTOKEN_USER)user_sid_buf)->User.Sid;
+    DWORD sid_len = GetLengthSid(user_sid);
+
+    // self-relative SD: header(20) | owner SID(user, sid_len) | group SID(dup) |
+    // DACL: ACL(8) + allow-all ACE(8 + sid_len)
+    constexpr SIZE_T kAceHdr = FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart);  // 8
+    SIZE_T kAceLen = kAceHdr + sid_len;
+    SIZE_T kAclLen = 8 + kAceLen;
+    SIZE_T kTotal  = 20 + sid_len * 2 + kAclLen;
+    if (buf_size < kTotal)
+        return false;
+    memset(buf, 0, buf_size);
+
+    // SD header (self-relative)
+    buf[0] = 1;
+    buf[2] = 0x04; buf[3] = 0x80;
+    *(DWORD *)(buf + 4)  = 20;
+    *(DWORD *)(buf + 8)  = 20 + (DWORD)sid_len;
+    *(DWORD *)(buf + 12) = 0;
+    *(DWORD *)(buf + 16) = 20 + (DWORD)sid_len * 2;
+
+    // Owner/Group SID
+    for (int s = 0; s < 2; s++)
+        memcpy(buf + 20 + s * sid_len, user_sid, sid_len);
+
+    // DACL
+    UINT8 *acl = buf + 20 + sid_len * 2;
+    acl[0] = 2;
+    *(WORD *)(acl + 2) = (WORD)kAclLen;
+    *(WORD *)(acl + 4) = 1;
+
+    // ACE: Everyone: FILE_ALL_ACCESS
+    alignas(8) UINT8 world_sid[SECURITY_MAX_SID_SIZE];
+    DWORD world_len = sizeof(world_sid);
+    CreateWellKnownSid(WinWorldSid, nullptr, (PSID)world_sid, &world_len);
+    UINT8 *ace = acl + 8;
+    ace[0] = 0;
+    *(WORD *)(ace + 2) = (WORD)kAceLen;
+    *(DWORD *)(ace + 4) = 0x001F01FF;
+    memcpy(ace + kAceHdr, world_sid, world_len);
+
+    *out_size = kTotal;
+    return true;
+}
+
+static void stat_to_file_info(const FileStat &st, FSP_FSCTL_FILE_INFO *info) {
+    info->FileAttributes   = st.attributes;
+    info->ReparseTag       = 0;
+    info->FileSize         = st.file_size;
+    info->AllocationSize   = (st.file_size + OVERLAYFS_ALLOCATION_UNIT - 1)
+                             / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+    info->CreationTime     = st.creation_time;
+    info->LastAccessTime   = st.last_access_time;
+    info->LastWriteTime    = st.last_write_time;
+    info->ChangeTime       = st.last_write_time;
+    info->IndexNumber      = st.index_number;
+    info->HardLinks        = 0;
+}
+
+/* ================================================================ */
+/*  Per-file context helpers                                        */
+/* ================================================================ */
+
+static OverlayFileContext *alloc_file_context(const std::wstring &path) {
+    try {
+        auto ctx = std::make_unique<OverlayFileContext>();
+        ctx->path = path;
+        return ctx.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+static void free_file_context(OverlayFileContext *ctx) {
+    if (ctx) {
+        if (ctx->dir_buffer) {
+            FspFileSystemDeleteDirectoryBuffer(&ctx->dir_buffer);
+        }
+        delete ctx;
+    }
+}
+
+/* ================================================================ */
+/*  Callbacks                                                       */
+/* ================================================================ */
+
+static NTSTATUS CbGetVolumeInfo(FSP_FILE_SYSTEM *fs,
+                                FSP_FSCTL_VOLUME_INFO *volume_info)
+{
+    // Report capacity from upper layer
+    ULARGE_INTEGER total, free;
+    OverlayFsContext *ctx = (OverlayFsContext *)fs->UserContext;
+    std::wstring upper_root = ctx->overlay->upper_backend()->base_path();
+
+    WCHAR root[MAX_PATH];
+    if (!GetVolumePathNameW(upper_root.c_str(), root, MAX_PATH))
+        return ntstatus_from_win32(GetLastError());
+
+    if (!GetDiskFreeSpaceExW(root, nullptr, &total, &free))
+        return ntstatus_from_win32(GetLastError());
+
+    volume_info->TotalSize = total.QuadPart;
+    volume_info->FreeSize  = free.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbSetVolumeLabel(FSP_FILE_SYSTEM *fs,
+                                 PWSTR volume_label,
+                                 FSP_FSCTL_VOLUME_INFO *volume_info)
+{
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS CbGetSecurityByName(FSP_FILE_SYSTEM *fs,
+                                    PWSTR file_name, PUINT32 p_file_attributes,
+                                    PSECURITY_DESCRIPTOR security_descriptor,
+                                    SIZE_T *p_security_descriptor_size)
+{
+    OverlayFs *ovl = get_overlay(fs);
+    std::wstring rel = relative_path(fs, file_name);
+    // Lookup path in overlay
+    LookupResult r = ovl->lookup(rel);
+    if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted) {
+        trace_directory_callback("security-return", rel, ENOENT, static_cast<unsigned long>(STATUS_OBJECT_NAME_NOT_FOUND));
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    // Return file attributes
+    if (p_file_attributes)
+        *p_file_attributes = r.stat.attributes;
+
+    // 返回宽松安全描述符（允许所有访问）。
+    // 实际授权由 overlay 语义控制：写 lower 文件会触发 copy-up 到 upper，
+    // ACL 不应在 WinFsp 安全检查阶段阻止 copy-up 发生。
+    // 注意：查询阶段（security_descriptor==NULL）也必须返回正确的大小，
+    // 否则 WinFsp 认为无 SD，写入请求会被默认拒绝。
+    if (p_security_descriptor_size) {
+        alignas(8) UINT8 sd_buf[512];
+        SIZE_T need = 0;
+        if (build_allow_all_sd(ovl, sd_buf, sizeof(sd_buf), &need)) {
+            SIZE_T have = *p_security_descriptor_size;
+            *p_security_descriptor_size = need;
+            if (security_descriptor && have >= need)
+                memcpy(security_descriptor, sd_buf, need);
+        } else {
+            *p_security_descriptor_size = 0;
+        }
+    }
+    trace_directory_callback("security-return", rel, 0, 0, 0, 0,
+                             p_security_descriptor_size ? *p_security_descriptor_size : 0);
+    return STATUS_SUCCESS;
+}
+
+static inline bool upper_is_ntfs(FSP_FILE_SYSTEM *fs) {
+    OverlayFsContext *ctx = (OverlayFsContext *)fs->UserContext;
+    return ctx ? ctx->upper_is_ntfs : true;
+}
+
+static NTSTATUS CbCreate(FSP_FILE_SYSTEM *fs,
+                         PWSTR file_name, UINT32 create_options, UINT32 granted_access,
+                         UINT32 file_attributes, PSECURITY_DESCRIPTOR security_descriptor,
+                         UINT64 allocation_size,
+                         PVOID *p_file_context, FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFs *ovl = get_overlay(fs);
+    std::wstring rel = relative_path(fs, file_name);
+
+    // Create the file context
+    OverlayFileContext *fc = alloc_file_context(rel);
+    if (!fc) return STATUS_INSUFFICIENT_RESOURCES;
+
+    // Check if file already exists and its whiteout status
+    LookupResult r = ovl->lookup(rel);
+
+    if (r.layer == Layer::Upper || r.layer == Layer::Lower) {
+        // File exists. If create_options has FILE_DELETE_ON_CLOSE or similar,
+        // we handle it. But for a regular create, existing file means collision.
+        // However, WinFsp Create callback is called for CREATE_NEW/CREATE_ALWAYS.
+        // We'll use Overwrite (called separately) for overwrite cases.
+        free_file_context(fc);
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+
+    // File doesn't exist (or was whiteouted) — create in upper via overlay
+    if ((create_options & FILE_DIRECTORY_FILE) != 0 ||
+        (!upper_is_ntfs(fs) && (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+        int rc = ovl->mkdir(rel);
+        if (rc != 0) {
+            free_file_context(fc);
+            return (rc == EEXIST) ? STATUS_OBJECT_NAME_COLLISION : STATUS_UNSUCCESSFUL;
+        }
+        invalidate_lower_cache(rel);
+
+        fc->handle = nullptr;
+        fc->layer = Layer::Upper;
+        fc->is_directory = true;
+
+        FileStat st{};
+        if (ovl->upper_backend()->stat(rel, &st) != 0) {
+            free_file_context(fc);
+            return STATUS_UNSUCCESSFUL;
+        }
+        *p_file_context = fc;
+        stat_to_file_info(st, file_info);
+        notify_view(fs, ViewChangeKind::Path, rel);
+        notify_mutation(fs, ViewMutationKind::Changed, ViewMutationScope::Subtree, rel);
+        return STATUS_SUCCESS;
+    }
+
+    FileHandle h;
+    int rc = ovl->create(rel, file_attributes, &h);
+    if (rc != 0) {
+        free_file_context(fc);
+        return (rc == EEXIST) ? STATUS_OBJECT_NAME_COLLISION : STATUS_UNSUCCESSFUL;
+    }
+    invalidate_lower_cache(rel);
+
+    fc->handle = h;
+    fc->layer  = Layer::Upper;
+
+    FileStat st;
+    if (ovl->upper_backend()->stat(rel, &st) != 0) {
+        ovl->upper_backend()->close(h);
+        free_file_context(fc);
+        return STATUS_UNSUCCESSFUL;
+    }
+    fc->is_directory = st.is_directory;
+    *p_file_context = fc;
+    stat_to_file_info(st, file_info);
+    notify_view(fs, ViewChangeKind::Path, rel);
+    if (fc->is_directory) {
+        notify_mutation(fs, ViewMutationKind::Changed, ViewMutationScope::Subtree, rel);
+    } else {
+        fc->modified = true;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
+                       PWSTR file_name, UINT32 create_options, UINT32 granted_access,
+                       PVOID *p_file_context, FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFs *ovl = get_overlay(fs);
+    std::wstring rel = relative_path(fs, file_name);
+
+    LookupResult r = ovl->lookup(rel);
+    if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (r.stat.is_directory && (create_options & FILE_NON_DIRECTORY_FILE))
+        return STATUS_FILE_IS_A_DIRECTORY;
+    if (!r.stat.is_directory && (create_options & FILE_DIRECTORY_FILE))
+        return STATUS_NOT_A_DIRECTORY;
+
+    if ((r.layer == Layer::Lower || !upper_is_ntfs(fs)) && r.stat.is_directory) {
+        // 目录 access 位与文件写位重叠；只建立路径上下文，不做文件 open / copy-up。
+        int lower_index = -1;
+        if (r.layer == Layer::Lower) {
+            lower_index = ovl->visible_lower_index(rel);
+            if (lower_index < 0)
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        OverlayFileContext *fc = alloc_file_context(rel);
+        if (!fc) return STATUS_INSUFFICIENT_RESOURCES;
+        fc->layer = r.layer;
+        fc->lower_index = lower_index;
+        fc->is_directory = true;
+        stat_to_file_info(r.stat, file_info);
+        *p_file_context = fc;
+        trace_directory_callback("open-directory", rel, 0, 0, create_options, granted_access);
+        return STATUS_SUCCESS;
+    }
+
+    // Determine if write access is requested
+    bool for_write = (granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE)) != 0;
+
+    if (for_write)
+        notify_view(fs, ViewChangeKind::Path, rel);
+
+    OverlayFileContext *fc = alloc_file_context(rel);
+    if (!fc) return STATUS_INSUFFICIENT_RESOURCES;
+
+    Layer out_layer;
+    FileHandle h;
+    int lower_index = -1;
+    int rc = ovl->open_ex(rel, for_write, &h, &out_layer, &lower_index);
+    trace_directory_callback("open-return", rel, rc,
+        static_cast<unsigned long>(rc == 0 ? STATUS_SUCCESS :
+            (rc == ENOENT ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_ACCESS_DENIED)),
+        create_options, granted_access);
+    if (rc != 0) {
+        free_file_context(fc);
+        if (rc == ENOENT)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        return STATUS_ACCESS_DENIED;
+    }
+    if (for_write && out_layer == Layer::Upper)
+        invalidate_lower_cache(rel);
+
+    fc->handle = h;
+    fc->layer  = out_layer;
+    fc->lower_index = lower_index;   // SL-9：记住这一层，读/关都回到同一后端
+
+    // Get file info from the correct backend
+    Backend *bk = ovl->backend_of(out_layer, lower_index);
+    FileStat st;
+    if (bk->stat(rel, &st) != 0) {
+        bk->close(h);
+        free_file_context(fc);
+        return STATUS_UNSUCCESSFUL;
+    }
+    fc->is_directory = st.is_directory;
+    *p_file_context = fc;
+    stat_to_file_info(st, file_info);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbOverwrite(FSP_FILE_SYSTEM *fs,
+                            PVOID file_context, UINT32 file_attributes,
+                            BOOLEAN replace_file_attributes, UINT64 allocation_size,
+                            FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+
+    // Write operations only ever touch the upper layer (NtfsBackend).
+    // Open with write access performs copy-up first, so a lower-layer
+    // context here indicates an internal error — refuse defensively.
+    if (fc->layer != Layer::Upper)
+        return STATUS_ACCESS_DENIED;
+
+    // COW 已完成：该文件现在在 Upper，Lower 缓存条目失效
+    invalidate_lower_cache(fc->path);
+    notify_view(fs, ViewChangeKind::Path, fc->path);
+    fc->modified = true;
+
+    if (!upper_is_ntfs(fs)) {
+        OverlayFs *ovl = get_overlay(fs);
+        if (fc->handle) {
+            ovl->close(fc->handle, Layer::Upper);
+            fc->handle = nullptr;
+        }
+        ovl->upper_backend()->unlink(fc->path);
+        FileHandle new_h = nullptr;
+        int rc = ovl->upper_backend()->create(
+            fc->path, file_attributes ? file_attributes : FILE_ATTRIBUTE_ARCHIVE, &new_h);
+        if (rc != 0)
+            return STATUS_ACCESS_DENIED;
+        fc->handle = new_h;
+        FileStat st{};
+        if (ovl->upper_backend()->stat(fc->path, &st) == 0)
+            stat_to_file_info(st, file_info);
+        return STATUS_SUCCESS;
+    }
+
+    HANDLE h = (HANDLE)fc->handle;
+
+    // Truncate the file
+    FILE_ALLOCATION_INFO alloc_info = {0};
+    SetFileInformationByHandle(h, FileAllocationInfo, &alloc_info, sizeof(alloc_info));
+
+    // Set attributes if specified
+    if (file_attributes) {
+        FILE_BASIC_INFO basic = {0};
+        basic.FileAttributes = file_attributes;
+        SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic));
+    }
+
+    // Get updated info
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    GetFileInformationByHandle(h, &bhfi);
+    file_info->FileAttributes = bhfi.dwFileAttributes;
+    file_info->FileSize = ((UINT64)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+    file_info->AllocationSize = (file_info->FileSize + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+    file_info->CreationTime = ((PLARGE_INTEGER)&bhfi.ftCreationTime)->QuadPart;
+    file_info->LastAccessTime = ((PLARGE_INTEGER)&bhfi.ftLastAccessTime)->QuadPart;
+    file_info->LastWriteTime = ((PLARGE_INTEGER)&bhfi.ftLastWriteTime)->QuadPart;
+    file_info->ChangeTime = file_info->LastWriteTime;
+
+    return STATUS_SUCCESS;
+}
+
+static VOID CbCleanup(FSP_FILE_SYSTEM *fs,
+                      PVOID file_context, PWSTR file_name, ULONG flags)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (!fc) return;
+
+    if (flags & FspCleanupDelete) {
+        // File marked for deletion
+        OverlayFs *ovl = get_overlay(fs);
+        std::wstring rel = fc->path;
+
+        // Close the handle first (so file is not in use)
+        Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+        if (bk && fc->handle)
+            bk->close(fc->handle);
+
+        fc->handle = nullptr;
+
+        // Perform deletion with overlay semantics
+        ovl->delete_path(rel);
+        invalidate_lower_cache(rel);
+        fc->deleted = true;
+        notify_view(fs, ViewChangeKind::Subtree, rel);
+        notify_mutation(fs, ViewMutationKind::Deleted,
+                        fc->is_directory ? ViewMutationScope::Subtree : ViewMutationScope::Path,
+                        rel);
+    } else if (fc->modified && !fc->deleted) {
+        fc->modified = false;
+        notify_mutation(fs, ViewMutationKind::Changed,
+                        fc->is_directory ? ViewMutationScope::Subtree : ViewMutationScope::Path,
+                        fc->path);
+    }
+}
+
+static VOID CbClose(FSP_FILE_SYSTEM *fs,
+                    PVOID file_context)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (!fc) return;
+
+    OverlayFs *ovl = get_overlay(fs);
+
+    // Close the handle if still open (not cleaned up)
+    if (fc->handle) {
+        Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+        if (bk)
+            bk->close(fc->handle);
+    }
+    if (fc->modified && !fc->deleted) {
+        fc->modified = false;
+        notify_mutation(fs, ViewMutationKind::Changed,
+                        fc->is_directory ? ViewMutationScope::Subtree : ViewMutationScope::Path,
+                        fc->path);
+    }
+
+    free_file_context(fc);
+}
+
+static NTSTATUS CbRead(FSP_FILE_SYSTEM *fs,
+                       PVOID file_context, PVOID buffer, UINT64 offset, ULONG length,
+                       PULONG p_bytes_transferred)
+{
+    OverlayFs *ovl = get_overlay(fs);
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+
+    if (fc->is_directory) {
+        *p_bytes_transferred = 0;
+        return STATUS_FILE_IS_A_DIRECTORY;
+    }
+
+    // Route read through the correct Backend interface
+    Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+    size_t bytes_read = 0;
+    int rc = bk->read(fc->handle, buffer, length, offset, &bytes_read);
+    if (rc != 0)
+        return STATUS_IO_DEVICE_ERROR;  // rc 是 errno，不是 Win32 错误码
+    *p_bytes_transferred = (ULONG)bytes_read;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbWrite(FSP_FILE_SYSTEM *fs,
+                        PVOID file_context, PVOID buffer, UINT64 offset, ULONG length,
+                        BOOLEAN write_to_end_of_file, BOOLEAN constrained_io,
+                        PULONG p_bytes_transferred, FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (fc->is_directory) {
+        *p_bytes_transferred = 0;
+        return STATUS_FILE_IS_A_DIRECTORY;
+    }
+    // Ensure file is in upper layer for writing
+    if (fc->layer == Layer::Lower) {
+        // This shouldn't happen if Open did copy-up, but guard just in case
+        return STATUS_ACCESS_DENIED;
+    }
+
+    if (!upper_is_ntfs(fs)) {
+        OverlayFs *ovl = get_overlay(fs);
+        FileStat st{};
+        if (ovl->upper_backend()->stat(fc->path, &st) != 0)
+            return STATUS_UNSUCCESSFUL;
+        if (write_to_end_of_file)
+            offset = st.file_size;
+        if (constrained_io) {
+            if (offset >= st.file_size) {
+                *p_bytes_transferred = 0;
+                stat_to_file_info(st, file_info);
+                return STATUS_SUCCESS;
+            }
+            if (offset + length > st.file_size)
+                length = static_cast<ULONG>(st.file_size - offset);
+        }
+        size_t bw = 0;
+        int rc = ovl->write(fc->handle, buffer, length, offset, &bw);
+        if (rc != 0)
+            return (rc == ENOSPC) ? STATUS_DISK_FULL : STATUS_ACCESS_DENIED;
+        *p_bytes_transferred = static_cast<ULONG>(bw);
+        fc->modified = true;
+        notify_view(fs, ViewChangeKind::Path, fc->path);
+        if (ovl->upper_backend()->stat(fc->path, &st) == 0)
+            stat_to_file_info(st, file_info);
+        return STATUS_SUCCESS;
+    }
+
+    HANDLE h = (HANDLE)fc->handle;
+
+    if (constrained_io) {
+        LARGE_INTEGER file_size;
+        if (!GetFileSizeEx(h, &file_size))
+            return ntstatus_from_win32(GetLastError());
+        if (offset >= (UINT64)file_size.QuadPart)
+            return STATUS_SUCCESS;
+        if (offset + length > (UINT64)file_size.QuadPart)
+            length = (ULONG)((UINT64)file_size.QuadPart - offset);
+    }
+
+    OVERLAPPED ov = {0};
+    ov.Offset     = (DWORD)(offset & 0xFFFFFFFF);
+    ov.OffsetHigh = (DWORD)(offset >> 32);
+
+    if (!WriteFile(h, buffer, length, p_bytes_transferred, &ov))
+        return ntstatus_from_win32(GetLastError());
+
+    fc->modified = true;
+    notify_view(fs, ViewChangeKind::Path, fc->path);
+
+    // Return updated file info
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    GetFileInformationByHandle(h, &bhfi);
+    file_info->FileSize = ((UINT64)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+    file_info->AllocationSize = (file_info->FileSize + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+    file_info->CreationTime = ((PLARGE_INTEGER)&bhfi.ftCreationTime)->QuadPart;
+    file_info->LastAccessTime = ((PLARGE_INTEGER)&bhfi.ftLastAccessTime)->QuadPart;
+    file_info->LastWriteTime = ((PLARGE_INTEGER)&bhfi.ftLastWriteTime)->QuadPart;
+    file_info->ChangeTime = file_info->LastWriteTime;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbFlush(FSP_FILE_SYSTEM *fs,
+                        PVOID file_context,
+                        FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (!fc->handle) return STATUS_SUCCESS;
+
+    // Lower layer (DwarfsBackend) or non-NTFS backend: skip Win32 FlushFileBuffers.
+    if (fc->layer != Layer::Upper || !upper_is_ntfs(fs))
+        return STATUS_SUCCESS;
+
+    if (!FlushFileBuffers((HANDLE)fc->handle))
+        return ntstatus_from_win32(GetLastError());
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbGetFileInfo(FSP_FILE_SYSTEM *fs,
+                              PVOID file_context,
+                              FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFs *ovl = get_overlay(fs);
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+
+    // Route through the correct Backend interface (stat by path works for
+    // both NtfsBackend and DwarfsBackend handles)
+    Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+
+    FileStat st;
+    if (fc->layer == Layer::Lower) {
+        // Lower 层（dwarfs 只读）：命中 metadata cache 直接返回
+        {
+            std::lock_guard<std::mutex> lk(g_meta_mutex);
+            auto it = g_lower_meta_cache.find(fc->path);
+            if (it != g_lower_meta_cache.end()) {
+                stat_to_file_info(it->second, file_info);
+                return STATUS_SUCCESS;
+            }
+        }
+        if (bk->stat(fc->path, &st) != 0)
+            return STATUS_INVALID_PARAMETER;
+        {
+            std::lock_guard<std::mutex> lk(g_meta_mutex);
+            g_lower_meta_cache[fc->path] = st;
+        }
+    } else {
+        // Upper 层：每次真实 stat（COW 后可能变化）
+        if (bk->stat(fc->path, &st) != 0)
+            return STATUS_INVALID_PARAMETER;
+    }
+    stat_to_file_info(st, file_info);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbSetBasicInfo(FSP_FILE_SYSTEM *fs,
+                               PVOID file_context, UINT32 file_attributes,
+                               UINT64 creation_time, UINT64 last_access_time,
+                               UINT64 last_write_time, UINT64 change_time,
+                               FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (fc->layer != Layer::Upper)
+        return STATUS_ACCESS_DENIED;  // lower 只读，禁止修改属性
+
+    if (!upper_is_ntfs(fs)) {
+        OverlayFs *ovl = get_overlay(fs);
+        FileStat st{};
+        if (ovl->upper_backend()->stat(fc->path, &st) == 0)
+            stat_to_file_info(st, file_info);
+        return STATUS_SUCCESS;
+    }
+
+    HANDLE h = (HANDLE)fc->handle;
+
+    FILE_BASIC_INFO basic = {0};
+    if (file_attributes == INVALID_FILE_ATTRIBUTES)
+        file_attributes = 0;
+    else if (file_attributes == 0)
+        file_attributes = FILE_ATTRIBUTE_NORMAL;
+
+    basic.FileAttributes = file_attributes;
+    basic.CreationTime.QuadPart = creation_time;
+    basic.LastAccessTime.QuadPart = last_access_time;
+    basic.LastWriteTime.QuadPart = last_write_time;
+
+    if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic)))
+        return ntstatus_from_win32(GetLastError());
+
+    notify_view(fs, ViewChangeKind::Path, fc->path);
+
+    // Return updated info
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    GetFileInformationByHandle(h, &bhfi);
+    file_info->FileAttributes = bhfi.dwFileAttributes;
+    file_info->FileSize = ((UINT64)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+    file_info->AllocationSize = (file_info->FileSize + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+    file_info->CreationTime = ((PLARGE_INTEGER)&bhfi.ftCreationTime)->QuadPart;
+    file_info->LastAccessTime = ((PLARGE_INTEGER)&bhfi.ftLastAccessTime)->QuadPart;
+    file_info->LastWriteTime = ((PLARGE_INTEGER)&bhfi.ftLastWriteTime)->QuadPart;
+    file_info->ChangeTime = file_info->LastWriteTime;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbSetFileSize(FSP_FILE_SYSTEM *fs,
+                              PVOID file_context, UINT64 new_size,
+                              BOOLEAN set_allocation_size,
+                              FSP_FSCTL_FILE_INFO *file_info)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (fc->layer != Layer::Upper)
+        return STATUS_ACCESS_DENIED;  // lower 只读，禁止修改大小
+
+    if (!upper_is_ntfs(fs)) {
+        OverlayFs *ovl = get_overlay(fs);
+        FileStat st{};
+        if (ovl->upper_backend()->stat(fc->path, &st) == 0)
+            stat_to_file_info(st, file_info);
+        return STATUS_SUCCESS;
+    }
+
+    HANDLE h = (HANDLE)fc->handle;
+
+    if (set_allocation_size) {
+        FILE_ALLOCATION_INFO alloc = {0};
+        alloc.AllocationSize.QuadPart = new_size;
+        if (!SetFileInformationByHandle(h, FileAllocationInfo, &alloc, sizeof(alloc)))
+            return ntstatus_from_win32(GetLastError());
+    } else {
+        FILE_END_OF_FILE_INFO eof = {0};
+        eof.EndOfFile.QuadPart = new_size;
+        if (!SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof(eof)))
+            return ntstatus_from_win32(GetLastError());
+    }
+
+    fc->modified = true;
+    notify_view(fs, ViewChangeKind::Path, fc->path);
+
+    // Return updated info
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    GetFileInformationByHandle(h, &bhfi);
+    file_info->FileSize = ((UINT64)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+    file_info->AllocationSize = (file_info->FileSize + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbRename(FSP_FILE_SYSTEM *fs,
+                         PVOID file_context,
+                         PWSTR file_name, PWSTR new_file_name,
+                         BOOLEAN replace_if_exists)
+{
+    OverlayFs *ovl = get_overlay(fs);
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    std::wstring from = (fc && !fc->path.empty()) ? fc->path : relative_path(fs, file_name);
+    std::wstring to   = relative_path(fs, new_file_name);
+
+    // Handle rename across layers via overlay
+    int rc = ovl->rename(from, to);
+    if (rc != 0) {
+        if (rc == ENOENT) return STATUS_OBJECT_NAME_NOT_FOUND;
+        return STATUS_ACCESS_DENIED;
+    }
+
+    // rename 后 from/to 的 Lower 缓存条目失效
+    invalidate_lower_cache(from);
+    invalidate_lower_cache(to);
+    notify_view(fs, ViewChangeKind::Subtree, from);
+    notify_view(fs, ViewChangeKind::Subtree, to);
+    const auto scope = (fc && fc->is_directory) ? ViewMutationScope::Subtree : ViewMutationScope::Path;
+    if (fc) fc->path = to;
+    notify_mutation(fs, ViewMutationKind::Renamed, scope, from, scope, to);
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbGetSecurity(FSP_FILE_SYSTEM *fs,
+                              PVOID file_context,
+                              PSECURITY_DESCRIPTOR security_descriptor,
+                              SIZE_T *p_security_descriptor_size)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+
+    if (p_security_descriptor_size) {
+        if (fc->layer == Layer::Upper && upper_is_ntfs(fs)) {
+            // Upper: 返回真实 SD（NtfsBackend 的物理文件）
+            HANDLE h = (HANDLE)fc->handle;
+            DWORD size_needed = 0;
+            DWORD have = (DWORD)*p_security_descriptor_size;
+            if (!GetKernelObjectSecurity(h,
+                    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    security_descriptor, have, &size_needed))
+            {
+                if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+                    *p_security_descriptor_size = 0;
+            }
+            *p_security_descriptor_size = size_needed;
+        } else {
+            // Lower (DwarfsBackend): 无内核对象，返回宽松 SD（只读文件也允许
+            // 读写访问，写入会由 overlay 层触发 copy-up）
+            OverlayFs *ovl = get_overlay(fs);
+            alignas(8) UINT8 sd_buf[512];
+            SIZE_T need = 0;
+            if (build_allow_all_sd(ovl, sd_buf, sizeof(sd_buf), &need)) {
+                SIZE_T have = *p_security_descriptor_size;
+                *p_security_descriptor_size = need;
+                if (security_descriptor && have >= need)
+                    memcpy(security_descriptor, sd_buf, need);
+            } else {
+                *p_security_descriptor_size = 0;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbSetSecurity(FSP_FILE_SYSTEM *fs,
+                              PVOID file_context,
+                              SECURITY_INFORMATION security_information,
+                              PSECURITY_DESCRIPTOR modification_descriptor)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    if (fc->layer != Layer::Upper)
+        return STATUS_ACCESS_DENIED;  // lower 只读，禁止修改安全描述符
+
+    if (!upper_is_ntfs(fs))
+        return STATUS_SUCCESS;
+
+    HANDLE h = (HANDLE)fc->handle;
+
+    if (!SetKernelObjectSecurity(h, security_information, modification_descriptor))
+        return ntstatus_from_win32(GetLastError());
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbReadDirectory(FSP_FILE_SYSTEM *fs,
+                                PVOID file_context0, PWSTR pattern, PWSTR marker,
+                                PVOID buffer, ULONG buffer_length,
+                                PULONG p_bytes_transferred)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context0;
+    OverlayFs *ovl = get_overlay(fs);
+
+    if (!fc->is_directory) {
+        *p_bytes_transferred = 0;
+        return STATUS_NOT_A_DIRECTORY;
+    }
+
+    trace_directory_callback("readdir-enter", fc->path);
+
+    // 手动分页实现（不使用 WinFsp 目录缓冲辅助）：
+    //   marker == NULL/空  → 重建条目缓存（首次调用）
+    //   marker 非空        → 从 marker（上次返回的最后一个条目名）之后继续
+    if (marker == nullptr || marker[0] == L'\0') {
+        std::wstring rel = fc->path;
+        int rc = ovl->readdir(rel, &fc->readdir_cache);
+        trace_directory_callback("readdir-result", rel, rc,
+            static_cast<unsigned long>(rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL));
+        if (rc != 0)
+            return STATUS_UNSUCCESSFUL;
+        // 按名称排序（大小写不敏感）
+        std::sort(fc->readdir_cache.begin(), fc->readdir_cache.end(),
+            [](const DirEntry &a, const DirEntry &b) {
+                return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+            });
+        fc->readdir_index = 0;
+    } else {
+        // 在缓存中定位 marker，从其后继续
+        size_t i = 0;
+        for (; i < fc->readdir_cache.size(); i++) {
+            if (_wcsicmp(fc->readdir_cache[i].name.c_str(), marker) == 0)
+                break;
+        }
+        fc->readdir_index = (i < fc->readdir_cache.size())
+                                ? i + 1
+                                : fc->readdir_cache.size();
+    }
+
+    // Size 只包含结构头和文件名的 UTF-16 字节，不含终止 NUL 或对齐填充。
+    // WinFsp 会据此计算 FileNameLength；把填充计入 Size 会暴露 "exclude\0"
+    // 这类名称，导致按长度缓存名称的客户端（如 Git core.fscache）查找失败。
+    // 缓冲区对齐及容量检查统一交给 WinFsp 的追加函数。
+    alignas(8) UINT8 entry_buffer[sizeof(FSP_FSCTL_DIR_INFO)
+                                 + FSP_FSCTL_TRANSACT_PATH_SIZEMAX];
+    ULONG used = 0;
+    while (fc->readdir_index < fc->readdir_cache.size()) {
+        const DirEntry &e = fc->readdir_cache[fc->readdir_index];
+        ULONG name_len = (ULONG)e.name.size();
+        ULONG entry_size = (ULONG)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf)
+                                   + name_len * sizeof(WCHAR));
+        if (entry_size > sizeof(entry_buffer))
+            return STATUS_NAME_TOO_LONG;
+        FSP_FSCTL_DIR_INFO *di = (FSP_FSCTL_DIR_INFO *)entry_buffer;
+        memset(di, 0, entry_size);
+        di->Size = (UINT16)entry_size;
+        di->FileInfo.FileAttributes = e.attributes;
+        di->FileInfo.FileSize       = e.file_size;
+        di->FileInfo.AllocationSize = (e.file_size + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                      / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+        di->FileInfo.CreationTime   = e.creation_time;
+        di->FileInfo.LastAccessTime = e.last_access_time;
+        di->FileInfo.LastWriteTime  = e.last_write_time;
+        di->FileInfo.ChangeTime     = e.last_write_time;
+        // 唯一文件 ID（WinFsp 内核按 IndexNumber 排序/去重，不能全为 0）
+        di->FileInfo.IndexNumber    = fc->readdir_index + 1;
+        di->FileInfo.HardLinks      = 1;
+        memcpy(di->FileNameBuf, e.name.data(), name_len * sizeof(WCHAR));
+        if (!FspFileSystemAddDirInfo(di, buffer, buffer_length, &used))
+            break;  // 未追加的条目保留，内核用 marker 续读
+        fc->readdir_index++;
+    }
+    *p_bytes_transferred = used;
+    if (fc->readdir_index >= fc->readdir_cache.size()) {
+        // 所有条目已返回：加终止标记（DirInfo == NULL）
+        FspFileSystemAddDirInfo(nullptr, buffer, buffer_length, p_bytes_transferred);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CbSetDelete(FSP_FILE_SYSTEM *fs,
+                            PVOID file_context, PWSTR file_name,
+                            BOOLEAN delete_file)
+{
+    OverlayFileContext *fc = (OverlayFileContext *)file_context;
+    fc->delete_on_cleanup = delete_file;
+
+    if (delete_file) {
+        // Mark: actual deletion happens in Cleanup
+        // But we need to check if deletion is allowed
+        OverlayFs *ovl = get_overlay(fs);
+        std::wstring rel = fc->path;
+
+        // 删除后文件隐藏（whiteout），Lower 缓存条目失效
+        invalidate_lower_cache(rel);
+
+        LookupResult r = ovl->lookup(rel);
+        if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+
+        // If it's a directory, check if empty (in the union view)
+        if (r.stat.is_directory) {
+            std::vector<DirEntry> entries;
+            ovl->readdir(rel, &entries);
+            if (!entries.empty())
+                return STATUS_DIRECTORY_NOT_EMPTY;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/* ================================================================ */
+/*  FSP_FILE_SYSTEM_INTERFACE table                                 */
+/* ================================================================ */
+
+static FSP_FILE_SYSTEM_INTERFACE OverlayFsInterface = {
+    .GetVolumeInfo        = CbGetVolumeInfo,
+    .SetVolumeLabel       = CbSetVolumeLabel,
+    .GetSecurityByName    = CbGetSecurityByName,
+    .Create               = CbCreate,
+    .Open                 = CbOpen,
+    .Overwrite            = CbOverwrite,
+    .Cleanup              = CbCleanup,
+    .Close                = CbClose,
+    .Read                 = CbRead,
+    .Write                = CbWrite,
+    .Flush                = CbFlush,
+    .GetFileInfo          = CbGetFileInfo,
+    .SetBasicInfo         = CbSetBasicInfo,
+    .SetFileSize          = CbSetFileSize,
+    .Rename               = CbRename,
+    .GetSecurity          = CbGetSecurity,
+    .SetSecurity          = CbSetSecurity,
+    .ReadDirectory        = CbReadDirectory,
+    .SetDelete            = CbSetDelete,
+};
+
+/* ================================================================ */
+/*  OverlayFsCreate / Delete                                        */
+/* ================================================================ */
+
+/* ----------------------------------------------------------------
+ * WinFsp 目录挂载点准备
+ *
+ * WinFsp 的目录挂载点不是"打开已存在目录再设重解析点"，而是走
+ * FspCreateDirectoryFileW(..., FILE_CREATE, ... | FILE_DELETE_ON_CLOSE)：
+ *   - 路径必须**不存在**，否则 NtCreateFile 返回 STATUS_OBJECT_NAME_COLLISION
+ *     (0xC0000035)。实测官方 memfs -m <已存在目录> 也是同一错误；
+ *   - 卸载（含进程退出）时目录随句柄关闭被删除。
+ * 因此挂载前只把已核对的空目录移除；现存重解析点、非空目录和普通文件
+ * 明确拒绝。产品层按自己的生命周期合同处理残留，不由前端猜测联接归属；
+ * 卸载后由 WinFspFrontend 补建空目录，产品层 ensure_mount_point_dir 兜底。
+ * ---------------------------------------------------------------- */
+static std::wstring trim_trailing_backslash(const std::wstring &in) {
+    std::wstring s = in;
+    while (s.size() > 3 && s.back() == L'\\')
+        s.pop_back();
+    return s;
+}
+
+static bool directory_is_empty(const std::wstring &path) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((path + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    bool empty = true;
+    do {
+        if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+            empty = false;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return empty;
+}
+
+static NTSTATUS prepare_directory_mount_point(const std::wstring &mp_in,
+                                              std::string *err_msg) {
+    const std::wstring mp = trim_trailing_backslash(mp_in);
+    DWORD attrs = GetFileAttributesW(mp.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+            return STATUS_SUCCESS;   // WinFsp 会自建联接目录
+        if (err_msg) *err_msg = "挂载点不可访问（err=" + std::to_string(e) + "）";
+        return ntstatus_from_win32(e);
+    }
+
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (err_msg) *err_msg = "挂载点是重解析点，拒绝自动替换";
+        return STATUS_REPARSE_POINT_NOT_RESOLVED;
+    }
+
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (err_msg) *err_msg = "挂载点已存在且不是目录";
+        return STATUS_NOT_A_DIRECTORY;
+    }
+
+    if (!directory_is_empty(mp)) {
+        if (err_msg) *err_msg =
+            "WinFsp 目录挂载点要求空目录：WinFsp 用 FILE_CREATE 自建联接、"
+            "卸载时删除，已存在的目录一律失败（0xC0000035）。"
+            "请先清空该目录（overlay 前端应挂到空目录）";
+        return STATUS_DIRECTORY_NOT_EMPTY;
+    }
+
+    if (!RemoveDirectoryW(mp.c_str())) {
+        DWORD e = GetLastError();
+        if (err_msg) *err_msg = "移除空挂载点目录失败（err=" +
+                                std::to_string(e) + "）";
+        return ntstatus_from_win32(e);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS OverlayFsCreate(
+    const std::wstring &upper_path,
+    const std::vector<std::wstring> &lower_paths,
+    const std::wstring &mount_point,
+    const std::wstring &volume_prefix,
+    FSP_FILE_SYSTEM **out_filesystem)
+{
+    return OverlayFsCreateWithUpperBackend(
+        upper_path, "ntfs", lower_paths, mount_point, volume_prefix, out_filesystem);
+}
+
+NTSTATUS OverlayFsCreateWithUpperBackend(
+    const std::wstring &upper_path,
+    const std::string &upper_backend_name,
+    const std::vector<std::wstring> &lower_paths,
+    const std::wstring &mount_point,
+    const std::wstring &volume_prefix,
+    FSP_FILE_SYSTEM **out_filesystem)
+{
+    *out_filesystem = nullptr;
+
+    const std::string effective_upper =
+        upper_backend_name.empty() ? std::string("ntfs") : upper_backend_name;
+
+    if (effective_upper == "ntfs") {
+        // Validate upper directory
+        HANDLE hUpper = CreateFileW(upper_path.c_str(), FILE_READ_ATTRIBUTES, 0, nullptr,
+                                    OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (hUpper == INVALID_HANDLE_VALUE) {
+            return ntstatus_from_win32(GetLastError());
+        }
+        CloseHandle(hUpper);
+    } else {
+        BackendDescriptor upper_desc;
+        if (!vfsbridge_find_backend_desc(effective_upper, &upper_desc) ||
+            !upper_desc.creator) {
+            return STATUS_DLL_NOT_FOUND;
+        }
+        if ((upper_desc.capabilities & BACKEND_CAP_WRITABLE) == 0) {
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
+    }
+
+    // 统一探测并验证 lower source。后续创建阶段复用同一份 plan，避免
+    // 验证和实际创建分别判断后缀而产生分歧。
+    std::vector<BackendPlan> lower_plans;
+    lower_plans.reserve(lower_paths.size());
+    for (const auto &lower_path : lower_paths) {
+        BackendPlan plan;
+        std::string probe_error;
+        if (!vfsbridge_resolve_backend(lower_path, &plan, &probe_error)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        lower_plans.push_back(plan);
+    }
+
+
+    // Create backends（通过 vfsbridge 注册表，许可证隔离）
+    //   Ntfs: 由 unionfs-win.dll 内置注册（MIT）
+    //   Dwarfs: 由 dwarfs-backend.dll 插件注册（GPL）
+    auto upper = vfsbridge_create_backend_by_name(effective_upper, upper_path);
+    if (!upper)
+        return effective_upper == "ntfs" ? STATUS_DLL_NOT_FOUND : STATUS_INVALID_PARAMETER;
+
+    // 逐层创建 lower backend（从底到顶）
+    std::vector<std::unique_ptr<Backend>> lowers;
+    for (size_t i = 0; i < lower_paths.size(); ++i) {
+        const auto &lower_path = lower_paths[i];
+        const BackendPlan &plan = lower_plans[i];
+        const std::string &bk_name = !plan.backend_name.empty()
+            ? plan.backend_name
+            : std::string(vfsbridge_backend_type_name(plan.backend));
+        const std::wstring &effective_lp =
+            !plan.effective_source_path.empty() ? plan.effective_source_path : lower_path;
+        if (!vfsbridge_backend_registered_by_name(bk_name)) {
+            return STATUS_DLL_NOT_FOUND;
+        }
+        auto lower = vfsbridge_create_backend_by_name(bk_name, effective_lp);
+        if (!lower)
+            return STATUS_INVALID_PARAMETER;
+        lowers.push_back(std::move(lower));
+    }
+
+    // Create overlay
+    auto overlay = std::make_unique<OverlayFs>(std::move(upper),
+                                               std::move(lowers));
+
+    trace_directory_callback("diagnostics-enabled", L"");
+
+
+    // Setup volume params
+    FILETIME creation_time;
+    GetSystemTimeAsFileTime(&creation_time);
+
+    FSP_FSCTL_VOLUME_PARAMS vp = {0};
+    vp.SectorSize               = OVERLAYFS_ALLOCATION_UNIT;
+    vp.SectorsPerAllocationUnit = 1;
+    vp.VolumeCreationTime       = ((PLARGE_INTEGER)&creation_time)->QuadPart;
+    vp.VolumeSerialNumber       = 0;
+    vp.FileInfoTimeout          = 1000;
+    vp.DirInfoTimeout           = 1000;   // 目录信息缓存（重复枚举命中内核缓存）
+    vp.CaseSensitiveSearch      = 0;
+    vp.CasePreservedNames       = 1;
+    vp.UnicodeOnDisk            = 1;
+    vp.PersistentAcls           = 0;
+    vp.PostCleanupWhenModifiedOnly = 1;
+    vp.PassQueryDirectoryPattern  = 0;    // 直接返回全量条目（不做模式过滤，简化路径）
+    vp.FlushAndPurgeOnCleanup   = 1;
+    vp.UmFileContextIsUserContext2 = 1;
+
+    if (!volume_prefix.empty())
+        wcscpy_s(vp.Prefix, sizeof(vp.Prefix) / sizeof(WCHAR), volume_prefix.c_str());
+
+    wcscpy_s(vp.FileSystemName, sizeof(vp.FileSystemName) / sizeof(WCHAR), L"unionfs-win");
+
+    // Create FSP file system
+    FSP_FILE_SYSTEM *fs = nullptr;
+    NTSTATUS result = FspFileSystemCreate(
+        const_cast<PWSTR>(vp.Prefix[0] ? L"" FSP_FSCTL_NET_DEVICE_NAME : L"" FSP_FSCTL_DISK_DEVICE_NAME),
+        &vp, &OverlayFsInterface, &fs);
+    if (!NT_SUCCESS(result)) {
+        fprintf(stderr, "FspFileSystemCreate failed: 0x%08x\n", result);
+        return result;
+    }
+
+    // Set user context
+    OverlayFsContext *ctx = new OverlayFsContext();
+    ctx->overlay = std::move(overlay);
+    ctx->view_source = std::make_shared<OverlayViewSource>(ctx->overlay.get());
+    ctx->volume_prefix = volume_prefix;
+    ctx->upper_is_ntfs = (effective_upper == "ntfs");
+    fs->UserContext = ctx;
+
+    // Set mount point
+    // 盘符挂载点（"X:" / "X:\"）与目录挂载点（"X:\path"）的判定：
+    // 旧实现用 mp[1]==':' 判断，会把所有绝对路径当成盘符 → 跳过目录准备，
+    // 于是 WinFsp 的 FILE_CREATE 撞上已存在目录（0xC0000035）。
+    auto is_drive_point = [](const std::wstring &p) {
+        return (p.size() == 2 && p[1] == L':') ||
+               (p.size() == 3 && p[1] == L':' && p[2] == L'\\');
+    };
+    std::wstring mp = mount_point;
+    const bool dir_mount = !is_drive_point(mp);
+    if (dir_mount) {
+        // 目录挂载点必须"不存在"（WinFsp 用 FILE_CREATE 自建联接）
+        std::string perr;
+        NTSTATUS pr = prepare_directory_mount_point(mp, &perr);
+        if (!NT_SUCCESS(pr)) {
+            if (!perr.empty())
+                fprintf(stderr, "[winfsp] 挂载点准备失败: %s\n", perr.c_str());
+            OverlayFsDelete(fs);
+            return pr;
+        }
+    }
+    result = FspFileSystemSetMountPoint(fs, const_cast<PWSTR>(mp.c_str()));
+    if (!NT_SUCCESS(result)) {
+        fprintf(stderr, "FspFileSystemSetMountPoint failed: 0x%08x\n", result);
+        OverlayFsDelete(fs);
+        return result;
+    }
+
+    FspFileSystemSetDebugLog(fs, 0);
+
+    *out_filesystem = fs;
+    return STATUS_SUCCESS;
+}
+
+void OverlayFsDelete(FSP_FILE_SYSTEM *filesystem) {
+    if (!filesystem) return;
+
+    OverlayFsContext *ctx = (OverlayFsContext *)filesystem->UserContext;
+    if (ctx) {
+        if (ctx->view_source)
+            ctx->view_source->detach();
+        ctx->view_source.reset();
+        ctx->mutation_dispatcher.reset();
+        delete ctx;
+        filesystem->UserContext = nullptr;
+    }
+
+    FspFileSystemDelete(filesystem);
+}
+
+OverlayFs *OverlayFsGet(FSP_FILE_SYSTEM *filesystem) {
+    if (!filesystem || !filesystem->UserContext)
+        return nullptr;
+    auto *ctx = (OverlayFsContext *)filesystem->UserContext;
+    return ctx->overlay.get();
+}
+
+std::shared_ptr<OverlayViewSource> OverlayFsViewSourceGet(
+    FSP_FILE_SYSTEM *filesystem) {
+    if (!filesystem || !filesystem->UserContext)
+        return nullptr;
+    auto *ctx = (OverlayFsContext *)filesystem->UserContext;
+    return ctx->view_source;
+}
+
+void OverlayFsNotifyChange(FSP_FILE_SYSTEM *filesystem,
+                           const ViewChange &change) {
+    if (!filesystem || !filesystem->UserContext)
+        return;
+    auto *ctx = (OverlayFsContext *)filesystem->UserContext;
+    if (ctx->view_source)
+        ctx->view_source->notify_change(change);
+}
+
+void OverlayFsSetMutationDispatcher(
+    FSP_FILE_SYSTEM *filesystem,
+    std::shared_ptr<ViewMutationDispatcher> dispatcher) {
+    if (!filesystem || !filesystem->UserContext)
+        return;
+    auto *ctx = (OverlayFsContext *)filesystem->UserContext;
+    ctx->mutation_dispatcher = std::move(dispatcher);
+}

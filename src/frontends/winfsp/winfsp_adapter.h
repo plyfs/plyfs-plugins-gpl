@@ -1,0 +1,79 @@
+/**
+ * @file winfsp_adapter.h
+ *
+ * WinFsp 适配器 — 将 OverlayFs 连接到 WinFsp FSP_FILE_SYSTEM_INTERFACE。
+ */
+
+#pragma once
+#include "../../unionfs/overlayfs.h"
+#include "../../unionfs/overlay_view_source.h"
+#include "../../vfsbridge/view_mutation.h"
+#include <winfsp/winfsp.h>
+#include <memory>
+#include <vector>
+
+#define OVERLAYFS_ALLOCATION_UNIT  4096
+#define OVERLAYFS_FULLPATH_SIZE    (MAX_PATH + FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR))
+
+/// Per-file context stored in WinFsp's file context
+struct OverlayFileContext {
+    FileHandle handle = nullptr;   // Backend 不透明文件句柄；lower 目录没有文件句柄
+    Layer      layer = Layer::NotFound;
+    int        lower_index = -1;  // 来源 lower 下标（SL-9：多 lower 时必须精确回读）
+    bool       is_directory = false;
+    std::wstring path;            // Relative path from mount point
+    PVOID      dir_buffer = nullptr; // Directory buffer for ReadDirectory
+    bool       delete_on_cleanup = false;
+
+    // Cached readdir state (for incremental directory enumeration)
+    std::vector<DirEntry> readdir_cache;
+    size_t                readdir_index = 0;
+    bool       modified = false;
+    bool       deleted = false;
+};
+
+/// Per-filesystem context stored in FSP_FILE_SYSTEM->UserContext
+struct OverlayFsContext {
+    std::unique_ptr<OverlayFs> overlay;
+    std::shared_ptr<OverlayViewSource> view_source;
+    std::shared_ptr<ViewMutationDispatcher> mutation_dispatcher;
+    std::wstring volume_prefix;   // Volume prefix (e.g., \foo\bar)
+    bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
+};
+
+/// 创建 OverlayFs 并返回 WinFsp 文件系统。
+/// lower_paths：从底到顶的只读层（目录、镜像或 Archive），可为空。
+NTSTATUS OverlayFsCreate(
+    const std::wstring &upper_path,
+    const std::vector<std::wstring> &lower_paths,
+    const std::wstring &mount_point,
+    const std::wstring &volume_prefix,
+    FSP_FILE_SYSTEM **out_filesystem);
+
+/// FA14.01：支持指定 upper 后端名称（为空时默认 "ntfs"）的 OverlayFs 创建入口。
+NTSTATUS OverlayFsCreateWithUpperBackend(
+    const std::wstring &upper_path,
+    const std::string &upper_backend_name,
+    const std::vector<std::wstring> &lower_paths,
+    const std::wstring &mount_point,
+    const std::wstring &volume_prefix,
+    FSP_FILE_SYSTEM **out_filesystem);
+
+/// 删除 OverlayFs 文件系统
+void OverlayFsDelete(FSP_FILE_SYSTEM *filesystem);
+
+/// 获取文件系统持有的 OverlayFs（非 owning；filesystem 删除后失效）。
+OverlayFs *OverlayFsGet(FSP_FILE_SYSTEM *filesystem);
+
+/// 获取该文件系统发布的只读视图；生命周期由 FSP 文件系统持有。
+std::shared_ptr<OverlayViewSource> OverlayFsViewSourceGet(
+    FSP_FILE_SYSTEM *filesystem);
+
+/// 从 WinFsp 回调向视图订阅者发布变更。
+void OverlayFsNotifyChange(FSP_FILE_SYSTEM *filesystem,
+                           const ViewChange &change);
+
+/// 绑定宿主/前端拥有的修改完成分发器（不转移所有权或关闭权）。
+void OverlayFsSetMutationDispatcher(
+    FSP_FILE_SYSTEM *filesystem,
+    std::shared_ptr<ViewMutationDispatcher> dispatcher);

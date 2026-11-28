@@ -1,0 +1,9 @@
+PPMd7 (PPMdH codec) (statically embedded in src/backends/archive/ppmd7/)
+
+Source header statement from Ppmd7.c / Ppmd7Dec.c / Ppmd.h:
+  Ppmd7.c -- PPMdH codec
+  2023-09-07 : Igor Pavlov : Public domain
+  This code is based on PPMd var.H (2001): Dmitry Shkarin : Public domain
+
+Origin: LZMA SDK (Igor Pavlov), based on Dmitry Shkarin's PPMd var.H.
+License Status: Public domain.

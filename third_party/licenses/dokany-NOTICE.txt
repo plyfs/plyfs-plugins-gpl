@@ -1,0 +1,19 @@
+Dokany Frontend Plugin Notice (plugins/dokany-frontend.dll)
+
+Engineering fact notice (does not constitute legal advice):
+- Package Mode Inclusion: `full` build mode only (excluded in `mit-only` builds).
+- Component: `plugins/dokany-frontend.dll` links against `poc/dokany/bin/dokan2.lib`
+  (headers in `poc/dokany/`). The Dokan driver and `dokan2.dll` runtime are NOT
+  bundled in the FastFS archive and are external system prerequisites when
+  using the Dokan frontend.
+- Copyright Notices (from `poc/dokany/dokan.h`):
+  Copyright (C) 2020 - 2025 Google, Inc.
+  Copyright (C) 2015 - 2019 Adrien J. <liryna.stark@gmail.com> and Maxime C. <maxime@islog.com>
+  Copyright (C) 2007 - 2011 Hiroki Asakawa <info@dokan-dev.net>
+- License: GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later).
+  See `dokany-LGPL-3.0.txt` in this directory for the full LGPLv3 text.
+- LGPLv3 Dynamic Linking / Relinking Note:
+  `plugins/dokany-frontend.dll` dynamically binds to an external `dokan2.dll`
+  installed on the host system, permitting users to run with an interface-compatible
+  modified `dokan2.dll`. Upstream Dokany source code is available at:
+  https://github.com/dokan-dev/dokany

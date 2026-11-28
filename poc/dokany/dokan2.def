@@ -1,0 +1,6 @@
+LIBRARY dokan2.dll
+EXPORTS
+    DokanInit
+    DokanMain
+    DokanRemoveMountPoint
+    DokanShutdown

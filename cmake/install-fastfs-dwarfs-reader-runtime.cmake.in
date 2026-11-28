@@ -1,0 +1,174 @@
+# Optional SHARE-36 Dwarfs reader install closure.
+# This script is executed by cmake --install, after the reader and the normal
+# FastFS runtime files have been copied to the selected prefix.
+
+if(POLICY CMP0207)
+    cmake_policy(SET CMP0207 NEW)
+endif()
+
+set(_fastfs_dwarfs_bindir "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@")
+file(TO_CMAKE_PATH "${_fastfs_dwarfs_bindir}" _fastfs_dwarfs_bindir)
+set(_fastfs_dwarfs_reader "${_fastfs_dwarfs_bindir}/dwarfs.dll")
+if(NOT EXISTS "${_fastfs_dwarfs_reader}" OR
+   IS_DIRECTORY "${_fastfs_dwarfs_reader}")
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：缺少外部 section reader ${_fastfs_dwarfs_reader}")
+endif()
+
+execute_process(
+    COMMAND "@CMAKE_OBJDUMP@" -f "${_fastfs_dwarfs_reader}"
+    RESULT_VARIABLE _fastfs_dwarfs_machine_result
+    OUTPUT_VARIABLE _fastfs_dwarfs_machine_info
+    ERROR_VARIABLE _fastfs_dwarfs_machine_error
+)
+if(NOT "${_fastfs_dwarfs_machine_result}" STREQUAL "0")
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：无法识别 dwarfs.dll PE 文件：${_fastfs_dwarfs_machine_error}")
+endif()
+string(FIND "${_fastfs_dwarfs_machine_info}" "pei-x86-64" _fastfs_dwarfs_x64_pos)
+if(_fastfs_dwarfs_x64_pos EQUAL -1)
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：dwarfs.dll 不是 x64 PE：${_fastfs_dwarfs_machine_info}")
+endif()
+
+execute_process(
+    COMMAND "@CMAKE_OBJDUMP@" -p "${_fastfs_dwarfs_reader}"
+    RESULT_VARIABLE _fastfs_dwarfs_exports_result
+    OUTPUT_VARIABLE _fastfs_dwarfs_exports
+    ERROR_VARIABLE _fastfs_dwarfs_exports_error
+)
+if(NOT "${_fastfs_dwarfs_exports_result}" STREQUAL "0")
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：无法读取 dwarfs.dll exports：${_fastfs_dwarfs_exports_error}")
+endif()
+string(FIND "${_fastfs_dwarfs_exports}" "dwarfs_open_section" _fastfs_dwarfs_section_export_pos)
+if(_fastfs_dwarfs_section_export_pos EQUAL -1)
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：dwarfs.dll 不含必需的 dwarfs_open_section export")
+endif()
+
+set(_fastfs_dwarfs_runtime_directories
+    "${_fastfs_dwarfs_bindir};@UNIONFS_DWARFS_READER_RUNTIME_SEARCH_DIRS@")
+if(DEFINED ENV{SystemRoot} AND NOT "$ENV{SystemRoot}" STREQUAL "")
+    set(_fastfs_dwarfs_windows_root "$ENV{SystemRoot}")
+elseif(DEFINED ENV{WINDIR} AND NOT "$ENV{WINDIR}" STREQUAL "")
+    set(_fastfs_dwarfs_windows_root "$ENV{WINDIR}")
+else()
+    set(_fastfs_dwarfs_windows_root "C:/Windows")
+endif()
+file(TO_CMAKE_PATH "${_fastfs_dwarfs_windows_root}" _fastfs_dwarfs_windows_root)
+list(APPEND _fastfs_dwarfs_runtime_directories
+    "${_fastfs_dwarfs_windows_root}/System32")
+list(REMOVE_DUPLICATES _fastfs_dwarfs_runtime_directories)
+
+# Do not let an unrelated developer PATH satisfy or silently supply a package
+# dependency. The install prefix, explicitly selected Dwarfs runtime dirs, and
+# Windows system directory are the complete resolution boundary.
+list(JOIN _fastfs_dwarfs_runtime_directories ";" _fastfs_dwarfs_runtime_path)
+set(ENV{PATH} "${_fastfs_dwarfs_runtime_path}")
+file(GET_RUNTIME_DEPENDENCIES
+    LIBRARIES "${_fastfs_dwarfs_reader}"
+    RESOLVED_DEPENDENCIES_VAR _fastfs_dwarfs_resolved
+    UNRESOLVED_DEPENDENCIES_VAR _fastfs_dwarfs_unresolved
+    CONFLICTING_DEPENDENCIES_PREFIX _fastfs_dwarfs_conflicts
+    DIRECTORIES ${_fastfs_dwarfs_runtime_directories}
+    PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-[Ww][Ii][Nn]-"
+                        "^[Ee][Xx][Tt]-[Mm][Ss]-[Ww][Ii][Nn]-"
+)
+if(_fastfs_dwarfs_unresolved)
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：section reader 存在未解析依赖：${_fastfs_dwarfs_unresolved}")
+endif()
+foreach(_fastfs_dwarfs_conflict_name IN LISTS _fastfs_dwarfs_conflicts_FILENAMES)
+    set(_fastfs_dwarfs_conflict_var
+        "_fastfs_dwarfs_conflicts_${_fastfs_dwarfs_conflict_name}")
+    set(_fastfs_dwarfs_conflict_paths "${${_fastfs_dwarfs_conflict_var}}")
+    list(REMOVE_DUPLICATES _fastfs_dwarfs_conflict_paths)
+    set(_fastfs_dwarfs_conflict_hash "")
+    foreach(_fastfs_dwarfs_conflict_path IN LISTS _fastfs_dwarfs_conflict_paths)
+        if(NOT EXISTS "${_fastfs_dwarfs_conflict_path}" OR
+           IS_DIRECTORY "${_fastfs_dwarfs_conflict_path}")
+            message(FATAL_ERROR
+                "SHARE-36 安装闭包失败：同名 DLL 候选不是普通文件：${_fastfs_dwarfs_conflict_path}")
+        endif()
+        file(SHA256 "${_fastfs_dwarfs_conflict_path}" _fastfs_dwarfs_candidate_hash)
+        if(_fastfs_dwarfs_conflict_hash STREQUAL "")
+            set(_fastfs_dwarfs_conflict_hash "${_fastfs_dwarfs_candidate_hash}")
+        elseif(NOT _fastfs_dwarfs_conflict_hash STREQUAL _fastfs_dwarfs_candidate_hash)
+            message(FATAL_ERROR
+                "SHARE-36 安装闭包失败：同名 DLL 内容冲突：${_fastfs_dwarfs_conflict_name} (${_fastfs_dwarfs_conflict_paths})")
+        endif()
+    endforeach()
+endforeach()
+
+file(TO_CMAKE_PATH "${_fastfs_dwarfs_bindir}" _fastfs_dwarfs_bindir_normalized)
+string(TOLOWER "${_fastfs_dwarfs_bindir_normalized}" _fastfs_dwarfs_bindir_lower)
+string(TOLOWER "${_fastfs_dwarfs_windows_root}" _fastfs_dwarfs_windows_root_lower)
+set(_fastfs_dwarfs_copied_runtime_count 0)
+foreach(_fastfs_dwarfs_dependency IN LISTS _fastfs_dwarfs_resolved)
+    file(TO_CMAKE_PATH "${_fastfs_dwarfs_dependency}" _fastfs_dwarfs_dependency_path)
+    string(TOLOWER "${_fastfs_dwarfs_dependency_path}" _fastfs_dwarfs_dependency_lower)
+    string(FIND "${_fastfs_dwarfs_dependency_lower}"
+        "${_fastfs_dwarfs_bindir_lower}/" _fastfs_dwarfs_in_package)
+    string(FIND "${_fastfs_dwarfs_dependency_lower}"
+        "${_fastfs_dwarfs_windows_root_lower}/" _fastfs_dwarfs_in_windows_root)
+    if(_fastfs_dwarfs_in_package EQUAL 0 OR
+       _fastfs_dwarfs_in_windows_root EQUAL 0)
+        continue()
+    endif()
+
+    get_filename_component(_fastfs_dwarfs_dependency_name
+        "${_fastfs_dwarfs_dependency_path}" NAME)
+    set(_fastfs_dwarfs_package_dependency
+        "${_fastfs_dwarfs_bindir}/${_fastfs_dwarfs_dependency_name}")
+    if(EXISTS "${_fastfs_dwarfs_package_dependency}")
+        file(SHA256 "${_fastfs_dwarfs_dependency_path}" _fastfs_dwarfs_source_hash)
+        file(SHA256 "${_fastfs_dwarfs_package_dependency}" _fastfs_dwarfs_package_hash)
+        if(NOT _fastfs_dwarfs_source_hash STREQUAL _fastfs_dwarfs_package_hash)
+            message(FATAL_ERROR
+                "SHARE-36 安装闭包失败：同名 DLL 内容冲突：${_fastfs_dwarfs_dependency_name}")
+        endif()
+        continue()
+    endif()
+    file(INSTALL DESTINATION "${_fastfs_dwarfs_bindir}"
+        TYPE SHARED_LIBRARY FILES "${_fastfs_dwarfs_dependency_path}")
+    math(EXPR _fastfs_dwarfs_copied_runtime_count
+        "${_fastfs_dwarfs_copied_runtime_count} + 1")
+endforeach()
+
+# Re-run the recursive scan using only the finished install tree and Windows
+# system directory. This is the package-closure proof; source build directories
+# are intentionally no longer in PATH or DIRECTORIES.
+set(_fastfs_dwarfs_package_directories
+    "${_fastfs_dwarfs_bindir};${_fastfs_dwarfs_windows_root}/System32")
+set(ENV{PATH} "${_fastfs_dwarfs_package_directories}")
+file(GET_RUNTIME_DEPENDENCIES
+    LIBRARIES "${_fastfs_dwarfs_reader}"
+    RESOLVED_DEPENDENCIES_VAR _fastfs_dwarfs_package_resolved
+    UNRESOLVED_DEPENDENCIES_VAR _fastfs_dwarfs_package_unresolved
+    CONFLICTING_DEPENDENCIES_PREFIX _fastfs_dwarfs_package_conflicts
+    DIRECTORIES ${_fastfs_dwarfs_package_directories}
+    PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-[Ww][Ii][Nn]-"
+                        "^[Ee][Xx][Tt]-[Mm][Ss]-[Ww][Ii][Nn]-"
+)
+if(_fastfs_dwarfs_package_unresolved OR
+   _fastfs_dwarfs_package_conflicts_FILENAMES)
+    message(FATAL_ERROR
+        "SHARE-36 安装闭包失败：完成安装目录仍有未解析/冲突依赖； unresolved=${_fastfs_dwarfs_package_unresolved}; conflicts=${_fastfs_dwarfs_package_conflicts_FILENAMES}")
+endif()
+foreach(_fastfs_dwarfs_dependency IN LISTS _fastfs_dwarfs_package_resolved)
+    file(TO_CMAKE_PATH "${_fastfs_dwarfs_dependency}" _fastfs_dwarfs_dependency_path)
+    string(TOLOWER "${_fastfs_dwarfs_dependency_path}" _fastfs_dwarfs_dependency_lower)
+    string(FIND "${_fastfs_dwarfs_dependency_lower}"
+        "${_fastfs_dwarfs_bindir_lower}/" _fastfs_dwarfs_in_package)
+    string(FIND "${_fastfs_dwarfs_dependency_lower}"
+        "${_fastfs_dwarfs_windows_root_lower}/" _fastfs_dwarfs_in_windows_root)
+    if(NOT _fastfs_dwarfs_in_package EQUAL 0 AND
+       NOT _fastfs_dwarfs_in_windows_root EQUAL 0)
+        message(FATAL_ERROR
+            "SHARE-36 安装闭包失败：运行时依赖逃逸安装目录：${_fastfs_dwarfs_dependency_path}")
+    endif()
+endforeach()
+
+message(STATUS
+    "SHARE-36 Dwarfs reader 闭包通过：reader=x64/section-export，新增 runtime DLL=${_fastfs_dwarfs_copied_runtime_count}")

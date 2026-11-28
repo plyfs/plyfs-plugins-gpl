@@ -1,0 +1,70 @@
+diff --git a/include/ntfs-3g/compat.h b/include/ntfs-3g/compat.h
+index 288a86a..89275bd 100644
+--- a/include/ntfs-3g/compat.h
++++ b/include/ntfs-3g/compat.h
+@@ -80,7 +80,9 @@ extern char *strsep(char **stringp, const char *delim);
+ #define atoll			_atoi64
+ #define fdatasync		commit
+ #define __inline__		inline
++#if !defined(__GNUC__)
+ #define __attribute__(X)	/*nothing*/
++#endif
+ 
+ #else /* !defined WINDOWS */
+ 
+diff --git a/libntfs-3g/dir.c b/libntfs-3g/dir.c
+index 5cab5c5..4c52f60 100644
+--- a/libntfs-3g/dir.c
++++ b/libntfs-3g/dir.c
+@@ -841,10 +841,10 @@ static const ntfschar dotdot[3] = { const_cpu_to_le16('.'),
+  * union index_union -
+  * More helpers for ntfs_readdir().
+  */
+-typedef union {
++typedef union __attribute__((__transparent_union__)) {
+ 	INDEX_ROOT *ir;
+ 	INDEX_ALLOCATION *ia;
+-} index_union __attribute__((__transparent_union__));
++} index_union;
+ 
+ /**
+  * enum INDEX_TYPE -
+@@ -1257,7 +1257,7 @@ int ntfs_readdir(ntfs_inode *dir_ni, s64 *pos,
+ 		 * invoke the filldir() callback as appropriate.
+ 		 */
+ 		rc = ntfs_filldir(dir_ni, pos, index_vcn_size_bits,
+-				INDEX_TYPE_ROOT, ir, ie, dirent, filldir);
++				INDEX_TYPE_ROOT, (index_union){ .ir = ir }, ie, dirent, filldir);
+ 		if (rc) {
+ 			ntfs_attr_put_search_ctx(ctx);
+ 			ctx = NULL;
+@@ -1399,7 +1399,7 @@ find_next_index_buffer:
+ 		 * invoke the filldir() callback as appropriate.
+ 		 */
+ 		rc = ntfs_filldir(dir_ni, pos, index_vcn_size_bits,
+-				INDEX_TYPE_ALLOCATION, ia, ie, dirent, filldir);
++				INDEX_TYPE_ALLOCATION, (index_union){ .ia = ia }, ie, dirent, filldir);
+ 		if (rc)
+ 			goto err_out;
+ 	}
+diff --git a/ntfsprogs/utils.h b/ntfsprogs/utils.h
+index 6335924..4812bc0 100644
+--- a/ntfsprogs/utils.h
++++ b/ntfsprogs/utils.h
+@@ -110,13 +110,13 @@ char *ntfs_utils_reformat(char *out, int sz, const char *fmt);
+ char *ntfs_utils_unix_path(const char *in);
+ #define ntfs_log_redirect(fn,fi,li,le,d,fmt, args...) \
+ 		do { char _b[MAX_FMT]; ntfs_log_redirect(fn,fi,li,le,d, \
+-		ntfs_utils_reformat(_b,MAX_FMT,fmt), args); } while (0)
++		ntfs_utils_reformat(_b,MAX_FMT,fmt), ##args); } while (0)
+ #define printf(fmt, args...) \
+ 		do { char _b[MAX_FMT]; \
+-		printf(ntfs_utils_reformat(_b,MAX_FMT,fmt), args); } while (0)
++		printf(ntfs_utils_reformat(_b,MAX_FMT,fmt), ##args); } while (0)
+ #define fprintf(str, fmt, args...) \
+ 		do { char _b[MAX_FMT]; \
+-		fprintf(str, ntfs_utils_reformat(_b,MAX_FMT,fmt), args); } while (0)
++		fprintf(str, ntfs_utils_reformat(_b,MAX_FMT,fmt), ##args); } while (0)
+ #define vfprintf(file, fmt, args) \
+ 		do { char _b[MAX_FMT]; vfprintf(file, \
+ 		ntfs_utils_reformat(_b,MAX_FMT,fmt), args); } while (0)
