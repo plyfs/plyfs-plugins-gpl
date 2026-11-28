@@ -1,6 +1,6 @@
 # plyfs-plugins-gpl
 
-> Optional Copyleft (`GPL` / `LGPL`) Frontend & Backend Plugin Collection for Windows (`plyfs` Full Edition)
+> Optional Windows FUSE (`WinFsp` / `Dokany 2`), Compressed Archive (`DwarFS`) & Filesystem Plugins for `plyfs` (GPL / LGPL Isolated)
 
 [中文文档](README.zh-CN.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 

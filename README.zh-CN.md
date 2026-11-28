@@ -1,6 +1,6 @@
 # plyfs-plugins-gpl（中文文档）
 
-> Windows 可选 Copyleft（`GPL` / `LGPL`）前端与文件系统插件独立合集（用于 `plyfs` Full GPL 版）
+> 面向 `plyfs` Full 版的 Windows FUSE（`WinFsp` / `Dokany 2`）、高压缩归档（`DwarFS`）与 Ext4/NTFS 扩展插件合集（GPL / LGPL 物理隔离）
 
 [English](README.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
