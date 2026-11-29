@@ -334,7 +334,8 @@ private:
         fd->ftLastAccessTime.dwHighDateTime = (DWORD)(e.last_access_time >> 32);
         fd->ftLastWriteTime.dwLowDateTime = (DWORD)(e.last_write_time & 0xffffffff);
         fd->ftLastWriteTime.dwHighDateTime = (DWORD)(e.last_write_time >> 32);
-        wcscpy(fd->cFileName, e.name.c_str());
+        wcsncpy(fd->cFileName, e.name.c_str(), MAX_PATH - 1);
+        fd->cFileName[MAX_PATH - 1] = L'\0';
     }
 
     static bool want_write(ACCESS_MASK desired_access) {

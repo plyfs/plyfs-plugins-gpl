@@ -658,12 +658,31 @@ static NTSTATUS CbWrite(FSP_FILE_SYSTEM *fs,
 
     HANDLE h = (HANDLE)fc->handle;
 
+    if (write_to_end_of_file) {
+        LARGE_INTEGER file_size;
+        if (!GetFileSizeEx(h, &file_size))
+            return ntstatus_from_win32(GetLastError());
+        offset = (UINT64)file_size.QuadPart;
+    }
+
     if (constrained_io) {
         LARGE_INTEGER file_size;
         if (!GetFileSizeEx(h, &file_size))
             return ntstatus_from_win32(GetLastError());
-        if (offset >= (UINT64)file_size.QuadPart)
+        if (offset >= (UINT64)file_size.QuadPart) {
+            *p_bytes_transferred = 0;
+            BY_HANDLE_FILE_INFORMATION bhfi{};
+            if (GetFileInformationByHandle(h, &bhfi)) {
+                file_info->FileSize = ((UINT64)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+                file_info->AllocationSize = (file_info->FileSize + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                            / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+                file_info->CreationTime = ((PLARGE_INTEGER)&bhfi.ftCreationTime)->QuadPart;
+                file_info->LastAccessTime = ((PLARGE_INTEGER)&bhfi.ftLastAccessTime)->QuadPart;
+                file_info->LastWriteTime = ((PLARGE_INTEGER)&bhfi.ftLastWriteTime)->QuadPart;
+                file_info->ChangeTime = file_info->LastWriteTime;
+            }
             return STATUS_SUCCESS;
+        }
         if (offset + length > (UINT64)file_size.QuadPart)
             length = (ULONG)((UINT64)file_size.QuadPart - offset);
     }
