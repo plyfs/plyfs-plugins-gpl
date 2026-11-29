@@ -16,10 +16,10 @@ This repository isolates copyleft frontend and backend plugins physically separa
 
 ## Usage With Prebuilt Wave-1 Releases
 
-- **All-in-One Full GPLv3 Bundle**: Download `plyfs-windows-x64-full-gpl-0.1.0.zip` directly from [**plyfs Releases**](https://github.com/plyfs/plyfs/releases).
+- **All-in-One Full GPLv3 Bundle**: Download `plyfs-windows-x64-full-gpl-0.1.1.zip` directly from [**plyfs Releases**](https://github.com/plyfs/plyfs/releases).
 - **Or Add On Top of Pure-MIT Package**:
-  1. Extract `plyfs-windows-x64-mit-0.1.0.zip` (or install via PowerShell `irm https://plyfs.github.io/install.ps1 | iex`, Scoop `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or `winget install PlyFS.PlyFS` *Pending winget-pkgs PR*).
-  2. Extract `plyfs-plugins-gpl-windows-x64-0.1.0.zip` and copy desired `plugins\*.dll` into `bin\plugins\`.
+  1. Install via `plyfs-setup-0.1.1-x64.exe` (opt-in GPL task included), `irm https://plyfs.github.io/install.ps1 | iex`, Scoop (`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`), `plyfs-windows-x64-mit-0.1.1.zip`, or `winget install PlyFS.PlyFS` (*Pending winget-pkgs PR*).
+  2. Extract `plyfs-plugins-gpl-windows-x64-0.1.1.zip` and copy desired `plugins\*.dll` into `bin\plugins\`.
   3. Install external drivers/runtimes if required (`WinFsp`, `Dokany`, or `dwarfs.dll`) and verify SHA-256 / notices under `licenses\`.
 
 ## Vote on the Wave-2 Roadmap

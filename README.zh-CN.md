@@ -16,10 +16,10 @@
 
 ## 使用方式（[**plyfs Releases**](https://github.com/plyfs/plyfs/releases) 同页分发）
 
-- **方式 A（推荐直接下载 Full GPLv3 整包）**：直接下载 `plyfs-windows-x64-full-gpl-0.1.0.zip`（明确按 GPLv3 分发，开箱即用）；
+- **方式 A（推荐直接下载 Full GPLv3 整包）**：直接下载 `plyfs-windows-x64-full-gpl-0.1.1.zip`（明确按 GPLv3 分发，开箱即用）；
 - **方式 B（纯 MIT 基础包按需叠加）**：
-  1. 解压 `plyfs-windows-x64-mit-0.1.0.zip` 或通过 PowerShell / Scoop 安装（`irm https://plyfs.github.io/install.ps1 | iex`；`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`；`winget install PlyFS.PlyFS` *Pending winget-pkgs PR*）；
-  2. 解压 `plyfs-plugins-gpl-windows-x64-0.1.0.zip`，按需将 `plugins\*.dll` 放入 `bin\plugins\`；
+  1. 通过安装向导 `plyfs-setup-0.1.1-x64.exe`（可勾选按需拉取插件）、`plyfs-windows-x64-mit-0.1.1.zip` 或 PowerShell / Scoop 安装（`irm https://plyfs.github.io/install.ps1 | iex`；`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`；`winget install PlyFS.PlyFS` *Pending winget-pkgs PR*）；
+  2. 解压 `plyfs-plugins-gpl-windows-x64-0.1.1.zip`，按需将 `plugins\*.dll` 放入 `bin\plugins\`；
   3. 保留 `licenses\` 许可原文并安装对应的系统前置运行库（如 WinFsp / Dokany / `dwarfs.dll`）。
 
 ## 投票决定 Wave-2 优先方向
