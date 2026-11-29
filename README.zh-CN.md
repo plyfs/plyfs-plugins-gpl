@@ -24,4 +24,4 @@
 
 ## 投票决定 Wave-2 优先方向
 
-欢迎在 GitHub Discussions 置顶投票中选择下一波优先特性（**PlyFS 桌面端（GUI + Pro CLI）** vs **CowGit AI Agent 零拷贝工作区**）！
+欢迎在 GitHub Discussions 置顶投票中选择下一波优先特性（**PlyFS 桌面端 GUI** vs **CowGit AI Agent 零拷贝工作区** vs **新文件系统支持**）！

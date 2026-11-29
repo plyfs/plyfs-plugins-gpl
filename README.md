@@ -24,4 +24,4 @@ This repository isolates copyleft frontend and backend plugins physically separa
 
 ## Vote on the Wave-2 Roadmap
 
-Have feedback on Copyleft plugins or Wave-2 priorities (**PlyFS Desktop (GUI + Pro CLI)** vs **CowGit AI Agent Zero-Copy Workspaces**)? Join the pinned poll in GitHub Discussions!
+Have feedback on Copyleft plugins or Wave-2 priorities (**PlyFS Desktop GUI** vs **CowGit** vs **New Filesystems**)? Join the pinned poll in GitHub Discussions!
