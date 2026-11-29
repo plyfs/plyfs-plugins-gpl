@@ -3,6 +3,7 @@
 #include "dwarfs_cache.h"
 #include <windows.h>
 #include <shared_mutex>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -122,8 +123,8 @@ private:
     bool load_dll();
     void unload_dll();
 
-    // 三层缓存（metadata/handle/data），懒初始化
+    // 三层缓存（metadata/handle/data），线程安全懒初始化
     DwarfsCache cache_;
-    bool cache_ready_ = false;
+    std::once_flag cache_once_;
     void ensure_cache();
 };

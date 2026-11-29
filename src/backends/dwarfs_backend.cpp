@@ -12,22 +12,55 @@
 ///   1. 去掉前导反斜杠
 ///   2. 反斜杠 → 正斜杠
 ///   3. 确保以 '/' 开头（dwarfs 内部 inode 表使用 / 开头的绝对路径）
-static void to_dwarfs_path(const std::wstring &path, char *out, size_t out_size) {
+static bool to_dwarfs_path(const std::wstring &path, std::string *out) {
+    if (!out) return false;
     std::wstring norm = path;
-    if (!norm.empty() && norm[0] == L'\\')
-        norm = norm.substr(1);
+    for (auto &ch : norm) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (!norm.empty() && norm.front() == L'\\') {
+        norm.erase(norm.begin());
+    }
+    while (!norm.empty() && norm.back() == L'\\') {
+        norm.pop_back();
+    }
+    if (norm.empty()) {
+        *out = "/";
+        return true;
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, norm.data(), static_cast<int>(norm.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return false;
+    std::string utf8(static_cast<size_t>(needed) + 1, '\0');
+    utf8[0] = '/';
+    const int written = WideCharToMultiByte(
+        CP_UTF8, 0, norm.data(), static_cast<int>(norm.size()),
+        utf8.data() + 1, needed, nullptr, nullptr);
+    if (written != needed) return false;
+    for (size_t i = 1; i < utf8.size(); ++i) {
+        if (utf8[i] == '\\') utf8[i] = '/';
+    }
+    *out = std::move(utf8);
+    return true;
+}
 
-    WideCharToMultiByte(CP_UTF8, 0, norm.c_str(), -1, out, (int)out_size, 0, 0);
-    for (char *p = out; *p; ++p) {
-        if (*p == '\\') *p = '/';
+static bool utf8_to_wstring_checked(const char *src, std::wstring *out) {
+    if (!src || !out) return false;
+    const size_t slen = std::strlen(src);
+    if (slen == 0) {
+        out->clear();
+        return true;
     }
-    if (out[0] != '/') {
-        size_t len = strlen(out);
-        if (len + 1 < out_size) {
-            memmove(out + 1, out, len + 1);
-            out[0] = '/';
-        }
-    }
+    const int wlen = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, src, static_cast<int>(slen), nullptr, 0);
+    if (wlen <= 0) return false;
+    std::wstring ws(static_cast<size_t>(wlen), L'\0');
+    const int converted = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, src, static_cast<int>(slen), ws.data(), wlen);
+    if (converted != wlen) return false;
+    *out = std::move(ws);
+    return true;
 }
 
 /// 将 unix 秒级 mtime 转换为 FILETIME（1601-01-01 epoch, 100-ns 单位）。
@@ -62,20 +95,21 @@ std::wstring DwarfsBackend::find_child_case(const std::wstring &parent,
     }
 
     // 缓存未命中：枚举整个目录（一次性填充，供后续兄弟路径复用）
-    char utf8[1024];
-    to_dwarfs_path(parent, utf8, sizeof(utf8));
-    auto *dir = fp_opendir(fs_, utf8);
+    std::string utf8;
+    if (!to_dwarfs_path(parent, &utf8)) return L"";
+    auto *dir = fp_opendir(fs_, utf8.c_str());
+    if (!dir) return L"";
 
     std::unordered_map<std::wstring, std::wstring> entries;
-    if (dir) {
-        dwarfs_dirent_t entry;
-        while (fp_readdir(dir, &entry) > 0) {
-            wchar_t wname[512];
-            MultiByteToWideChar(CP_UTF8, 0, entry.name, -1, wname, 512);
-            entries.emplace(to_lower(wname), wname);
-        }
-        fp_closedir(dir);
+    dwarfs_dirent_t entry;
+    int rrc = 0;
+    while ((rrc = fp_readdir(dir, &entry)) > 0) {
+        std::wstring wname;
+        if (!utf8_to_wstring_checked(entry.name, &wname)) continue;
+        entries.emplace(to_lower(wname), std::move(wname));
     }
+    fp_closedir(dir);
+    if (rrc < 0) return L"";
 
     std::wstring match;
     {
@@ -92,23 +126,37 @@ std::wstring DwarfsBackend::find_child_case(const std::wstring &parent,
 std::wstring DwarfsBackend::resolve_case(const std::wstring &path) {
     if (path.empty()) return L"";
 
+    std::wstring norm = path;
+    for (auto &ch : norm) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (!norm.empty() && norm.front() == L'\\') norm.erase(norm.begin());
+    while (!norm.empty() && norm.back() == L'\\') norm.pop_back();
+    if (norm.empty()) return L"";
+
+    const std::wstring norm_low = to_lower(norm);
     // negative 缓存快查（确认不存在的路径）
     {
         std::shared_lock lk(cache_mutex_);
-        if (neg_cache_.count(to_lower(path))) return L"";
+        if (neg_cache_.count(norm_low)) return L"";
     }
 
     // 逐组件解析，每级用父目录的条目映射做大小写不敏感匹配
     std::wstring resolved;
     size_t start = 0;
-    for (;;) {
-        size_t slash = path.find(L'\\', start);
-        std::wstring comp = path.substr(
+    while (start < norm.size()) {
+        size_t slash = norm.find(L'\\', start);
+        std::wstring comp = norm.substr(
             start, (slash == std::wstring::npos) ? std::wstring::npos : slash - start);
+        if (comp.empty()) {
+            if (slash == std::wstring::npos) break;
+            start = slash + 1;
+            continue;
+        }
         std::wstring actual = find_child_case(resolved, comp);
         if (actual.empty()) {
             std::unique_lock lk(cache_mutex_);
-            neg_cache_.insert(to_lower(path));
+            neg_cache_.insert(norm_low);
             return L"";
         }
         resolved = resolved.empty() ? actual : resolved + L"\\" + actual;
@@ -122,8 +170,47 @@ std::wstring DwarfsBackend::resolve_case(const std::wstring &path) {
 /*  DLL loading                                                      */
 /* ----------------------------------------------------------------- */
 
+static HMODULE load_dwarfs_dll_safe() {
+    auto try_in_dir_of = [](HMODULE mod) -> HMODULE {
+        wchar_t mod_path[MAX_PATH * 4]{};
+        const DWORD n = GetModuleFileNameW(mod, mod_path,
+                                           static_cast<DWORD>(std::size(mod_path)));
+        if (n == 0 || n >= std::size(mod_path)) return nullptr;
+        std::wstring dir(mod_path, n);
+        const size_t sep = dir.find_last_of(L"\\/");
+        if (sep == std::wstring::npos) return nullptr;
+        dir.resize(sep);
+        const std::wstring candidate = dir + L"\\dwarfs.dll";
+        HMODULE h = LoadLibraryExW(
+            candidate.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (h) return h;
+        // 若插件位于 bin\plugins\，再尝试上一级 bin\dwarfs.dll
+        const size_t psep = dir.find_last_of(L"\\/");
+        if (psep != std::wstring::npos) {
+            const std::wstring parent_cand = dir.substr(0, psep) + L"\\dwarfs.dll";
+            h = LoadLibraryExW(
+                parent_cand.c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (h) return h;
+        }
+        return nullptr;
+    };
+
+    HMODULE self_mod = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&load_dwarfs_dll_safe), &self_mod)) {
+        if (HMODULE h = try_in_dir_of(self_mod)) return h;
+    }
+    if (HMODULE h = try_in_dir_of(nullptr)) return h;
+    // 最后回退系统安全搜索顺序（避免 CWD 劫持）
+    return LoadLibraryExW(L"dwarfs.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+}
+
 bool DwarfsBackend::load_dll() {
-    dll_ = LoadLibraryW(L"dwarfs.dll");
+    dll_ = load_dwarfs_dll_safe();
     if (!dll_) return false;
 
 #define LOAD_AND_CHECK(member, funcname, type) do { \
@@ -184,18 +271,18 @@ DwarfsBackend::~DwarfsBackend() {
     unload_dll();
 }
 
-// 懒初始化三层缓存（首次 stat/open/read 时注入 dwarfs.dll 函数指针）
+// 线程安全懒初始化三层缓存（首次 stat/open/read 时注入 dwarfs.dll 函数指针）
 void DwarfsBackend::ensure_cache() {
-    if (cache_ready_) return;
-    DwarfsApi api;
-    api.open       = reinterpret_cast<void *>(fp_open);
-    api.close      = reinterpret_cast<void *>(fp_close);
-    api.stat       = reinterpret_cast<void *>(fp_stat);
-    api.open_file  = reinterpret_cast<void *>(fp_open_file);
-    api.read       = reinterpret_cast<void *>(fp_read);
-    api.close_file = reinterpret_cast<void *>(fp_close_file);
-    cache_.init(api, fs_);
-    cache_ready_ = true;
+    std::call_once(cache_once_, [this] {
+        DwarfsApi api;
+        api.open       = reinterpret_cast<void *>(fp_open);
+        api.close      = reinterpret_cast<void *>(fp_close);
+        api.stat       = reinterpret_cast<void *>(fp_stat);
+        api.open_file  = reinterpret_cast<void *>(fp_open_file);
+        api.read       = reinterpret_cast<void *>(fp_read);
+        api.close_file = reinterpret_cast<void *>(fp_close_file);
+        cache_.init(api, fs_);
+    });
 }
 
 /* ----------------------------------------------------------------- */
@@ -203,11 +290,11 @@ void DwarfsBackend::ensure_cache() {
 /* ----------------------------------------------------------------- */
 
 int DwarfsBackend::stat(const std::wstring &path, FileStat *out) {
-    if (!fs_ || !fp_stat) return EIO;
+    if (!fs_ || !fp_stat || !out) return EIO;
     std::wstring resolved = resolve_case(path);
     if (resolved.empty() && !path.empty()) return ENOENT;
-    char utf8[1024];
-    to_dwarfs_path(resolved, utf8, sizeof(utf8));
+    std::string utf8;
+    if (!to_dwarfs_path(resolved, &utf8)) return EINVAL;
 
     ensure_cache();
     DwarfsStat st;
@@ -222,7 +309,11 @@ int DwarfsBackend::stat(const std::wstring &path, FileStat *out) {
     // copy-up 永远不会被触发。只读性由 Backend::is_readonly() 保证。
     out->attributes = FILE_ATTRIBUTE_NORMAL;
     out->is_directory = (st.type == DwarfsBackend::DWARFS_DIR);
-    if (out->is_directory) out->attributes |= FILE_ATTRIBUTE_DIRECTORY;
+    if (out->is_directory) {
+        out->attributes |= FILE_ATTRIBUTE_DIRECTORY;
+    } else if (st.type == DwarfsBackend::DWARFS_SYMLINK) {
+        out->attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+    }
     // dwarfs 只提供 mtime（Unix 秒数），转换为 Windows FILETIME
     out->last_write_time  = mtime_to_filetime(st.mtime);
     out->last_access_time = out->last_write_time;
@@ -230,25 +321,26 @@ int DwarfsBackend::stat(const std::wstring &path, FileStat *out) {
     return 0;
 }
 
-int DwarfsBackend::open(const std::wstring &path, FileHandle *out, bool) {
-    if (!fs_ || !fp_open_file) return EIO;
+int DwarfsBackend::open(const std::wstring &path, FileHandle *out, bool writeable) {
+    if (writeable) return EROFS;
+    if (!fs_ || !fp_open_file || !out) return EIO;
     std::wstring resolved = resolve_case(path);
     if (resolved.empty() && !path.empty()) return ENOENT;
-    char utf8[1024];
-    to_dwarfs_path(resolved, utf8, sizeof(utf8));
+    std::string utf8;
+    if (!to_dwarfs_path(resolved, &utf8)) return EINVAL;
 
     // 目录：dwarfs 没有可用的目录文件句柄（readdir 走路径），
     // 返回 is_dir 标记句柄。只读后端的目录句柄不需要数据访问。
     dwarfs_stat_t st;
-    if (fp_stat(fs_, utf8, &st) == 0 && st.type == DwarfsBackend::DWARFS_DIR) {
-        auto *h = new FileHandleInternal{utf8, true};
+    if (fp_stat(fs_, utf8.c_str(), &st) == 0 && st.type == DwarfsBackend::DWARFS_DIR) {
+        auto *h = new FileHandleInternal{std::move(utf8), true};
         *out = h;
         return 0;
     }
 
     // 文件：惰性句柄（仅记录路径，实际读取由 DwarfsCache 管理）
     ensure_cache();
-    *out = new FileHandleInternal{utf8, false};
+    *out = new FileHandleInternal{std::move(utf8), false};
     return 0;
 }
 
@@ -272,33 +364,35 @@ int DwarfsBackend::close(FileHandle fh) {
 }
 
 int DwarfsBackend::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
-    if (!fs_ || !fp_opendir) return EIO;
+    if (!fs_ || !fp_opendir || !out) return EIO;
     std::wstring resolved = resolve_case(path);
-    if (resolved.empty() && !path.empty()) return 0;
-    char utf8[1024];
-    to_dwarfs_path(resolved, utf8, sizeof(utf8));
+    if (resolved.empty() && !path.empty()) return ENOENT;
+    std::string utf8;
+    if (!to_dwarfs_path(resolved, &utf8)) return EINVAL;
 
-    auto *dir = fp_opendir(fs_, utf8);
-    if (!dir) return 0;
+    auto *dir = fp_opendir(fs_, utf8.c_str());
+    if (!dir) return ENOTDIR;
 
     dwarfs_dirent_t entry;
-    while (fp_readdir(dir, &entry) > 0) {
+    int rrc = 0;
+    while ((rrc = fp_readdir(dir, &entry)) > 0) {
         DirEntry de;
-        wchar_t wname[512];
-        MultiByteToWideChar(CP_UTF8, 0, entry.name, -1, wname, 512);
-        de.name = wname;
+        if (!utf8_to_wstring_checked(entry.name, &de.name)) continue;
         de.file_size = entry.stat.size;
         // 与 stat 一致：不呈现只读属性（见 stat 注释）
         de.attributes = FILE_ATTRIBUTE_NORMAL;
-        if (entry.stat.type == DwarfsBackend::DWARFS_DIR)
+        if (entry.stat.type == DwarfsBackend::DWARFS_DIR) {
             de.attributes |= FILE_ATTRIBUTE_DIRECTORY;
+        } else if (entry.stat.type == DwarfsBackend::DWARFS_SYMLINK) {
+            de.attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+        }
         de.last_write_time  = mtime_to_filetime(entry.stat.mtime);
         de.last_access_time = de.last_write_time;
         de.creation_time    = de.last_write_time;
         out->push_back(std::move(de));
     }
     fp_closedir(dir);
-    return 0;
+    return (rrc < 0) ? EIO : 0;
 }
 
 int DwarfsBackend::create(const std::wstring&, uint32_t, FileHandle*) { return EROFS; }

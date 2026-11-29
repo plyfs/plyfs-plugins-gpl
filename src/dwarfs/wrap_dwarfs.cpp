@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
 
@@ -127,7 +128,8 @@ struct dwarfs_fs {
     dwarfs::null_logger                          log;
     std::shared_ptr<dwarfs::os_access>   os;
     dwarfs::reader::filesystem_v2        fs;
-    std::string                          last_error;
+    mutable std::mutex                   err_mu;
+    char                                 last_error[512]{};
     dwarfs_fs(const wchar_t* path)
         : os(std::make_shared<dwarfs::os_access_generic>())
         , fs(log, *os, std::filesystem::path(path)) {}
@@ -148,8 +150,15 @@ struct dwarfs_file {
     uint32_t                            inode_num;
 };
 
-static void set_error(dwarfs_fs* fs, std::string const& msg) {
-    fs->last_error = msg;
+static void set_error(dwarfs_fs* fs, const char* msg) noexcept {
+    if (!fs) return;
+    std::lock_guard<std::mutex> lk(fs->err_mu);
+    if (!msg) {
+        fs->last_error[0] = '\0';
+        return;
+    }
+    std::strncpy(fs->last_error, msg, sizeof(fs->last_error) - 1);
+    fs->last_error[sizeof(fs->last_error) - 1] = '\0';
 }
 
 static auto get_inode(dwarfs_fs* fs, const char* path)
@@ -161,6 +170,7 @@ static auto get_inode(dwarfs_fs* fs, const char* path)
 }
 
 dwarfs_fs_t* dwarfs_open(const wchar_t* image_path) {
+    if (!image_path || !image_path[0]) return nullptr;
     try { return new dwarfs_fs(image_path); } catch (...) { return nullptr; }
 }
 dwarfs_fs_t* dwarfs_open_section(void* section_handle, uint64_t size) {
@@ -170,15 +180,18 @@ dwarfs_fs_t* dwarfs_open_section(void* section_handle, uint64_t size) {
         return new dwarfs_fs(dwarfs::file_view{std::move(mapping)});
     } catch (...) { return nullptr; }
 }
-void dwarfs_close(dwarfs_fs_t* fs) { delete fs; }
+void dwarfs_close(dwarfs_fs_t* fs) {
+    try { delete fs; } catch (...) {}
+}
 
 int dwarfs_stat(dwarfs_fs_t* fs, const char* path, dwarfs_stat_t* out) {
+    if (!fs || !path || !out) return -1;
     try {
         auto iv = get_inode(fs, path);
         if (!iv) { set_error(fs, "not found"); return -1; }
         std::error_code ec;
         auto st = fs->fs.getattr(*iv, ec);
-        if (ec) { set_error(fs, ec.message()); return -1; }
+        if (ec) { set_error(fs, ec.message().c_str()); return -1; }
         memset(out, 0, sizeof(*out));
         out->size  = static_cast<uint64_t>(st.size());
         out->ino   = st.ino_unchecked();
@@ -190,12 +203,22 @@ int dwarfs_stat(dwarfs_fs_t* fs, const char* path, dwarfs_stat_t* out) {
         return 0;
     } catch (std::exception const& e) {
         set_error(fs, e.what()); return -1;
+    } catch (...) {
+        set_error(fs, "unknown exception"); return -1;
     }
 }
 
-const char* dwarfs_error(dwarfs_fs_t* fs) { return fs->last_error.c_str(); }
+const char* dwarfs_error(dwarfs_fs_t* fs) {
+    if (!fs) return "";
+    thread_local char tls_err[512];
+    std::lock_guard<std::mutex> lk(fs->err_mu);
+    std::memcpy(tls_err, fs->last_error, sizeof(tls_err));
+    tls_err[sizeof(tls_err) - 1] = '\0';
+    return tls_err;
+}
 
 dwarfs_dir_t* dwarfs_opendir(dwarfs_fs_t* fs, const char* path) {
+    if (!fs || !path) return nullptr;
     try {
         auto iv = get_inode(fs, path);
         if (!iv) { set_error(fs, "dir not found"); return nullptr; }
@@ -209,35 +232,48 @@ dwarfs_dir_t* dwarfs_opendir(dwarfs_fs_t* fs, const char* path) {
         return dir.release();
     } catch (std::exception const& e) {
         set_error(fs, e.what()); return nullptr;
+    } catch (...) {
+        set_error(fs, "unknown exception"); return nullptr;
     }
 }
 
 int dwarfs_readdir(dwarfs_dir_t* dir, dwarfs_dirent_t* entry) {
-    if (dir->pos >= dir->size) return 0;
-    auto dev = dir->fs->readdir(*dir->view, dir->pos);
-    if (!dev) return -1;
-    memset(entry, 0, sizeof(*entry));
-    std::string name = dev->name();
-    strncpy(entry->name, name.c_str(), sizeof(entry->name) - 1);
-    auto iv = dev->inode();
-    std::error_code ec;
-    auto st = dir->fs->getattr(iv, ec);
-    if (!ec) {
-        entry->stat.size  = static_cast<uint64_t>(st.size());
-        entry->stat.ino   = st.ino_unchecked();
-        entry->stat.mode  = st.mode_unchecked();
-        entry->stat.mtime = st.mtime_unchecked();
-        if (st.is_regular_file()) entry->stat.type = DWARFS_FILE;
-        else if (st.is_directory()) entry->stat.type = DWARFS_DIR;
-        else if (st.is_symlink())   entry->stat.type = DWARFS_SYMLINK;
+    if (!dir || !dir->fs || !dir->view || !entry) return -1;
+    try {
+        if (dir->pos >= dir->size) return 0;
+        auto dev = dir->fs->readdir(*dir->view, dir->pos);
+        if (!dev) return -1;
+        memset(entry, 0, sizeof(*entry));
+        std::string name = dev->name();
+        if (name.size() >= sizeof(entry->name)) return -1;
+        std::memcpy(entry->name, name.data(), name.size());
+        entry->name[name.size()] = '\0';
+        auto iv = dev->inode();
+        std::error_code ec;
+        auto st = dir->fs->getattr(iv, ec);
+        if (!ec) {
+            entry->stat.size  = static_cast<uint64_t>(st.size());
+            entry->stat.ino   = st.ino_unchecked();
+            entry->stat.mode  = st.mode_unchecked();
+            entry->stat.mtime = st.mtime_unchecked();
+            if (st.is_regular_file()) entry->stat.type = DWARFS_FILE;
+            else if (st.is_directory()) entry->stat.type = DWARFS_DIR;
+            else if (st.is_symlink())   entry->stat.type = DWARFS_SYMLINK;
+        }
+        dir->pos++;
+        return 1;
+    } catch (...) {
+        return -1;
     }
-    dir->pos++;
-    return 1;
 }
 
-void dwarfs_closedir(dwarfs_dir_t* dir) { delete dir->view; delete dir; }
+void dwarfs_closedir(dwarfs_dir_t* dir) {
+    if (!dir) return;
+    try { delete dir->view; delete dir; } catch (...) {}
+}
 
 dwarfs_file_t* dwarfs_open_file(dwarfs_fs_t* fs, const char* path) {
+    if (!fs || !path) return nullptr;
     try {
         auto iv = get_inode(fs, path);
         if (!iv) { set_error(fs, "file not found"); return nullptr; }
@@ -247,14 +283,25 @@ dwarfs_file_t* dwarfs_open_file(dwarfs_fs_t* fs, const char* path) {
         return f.release();
     } catch (std::exception const& e) {
         set_error(fs, e.what()); return nullptr;
+    } catch (...) {
+        set_error(fs, "unknown exception"); return nullptr;
     }
 }
 
 int64_t dwarfs_read(dwarfs_file_t* f, char* buf, uint64_t size, uint64_t offset) {
+    if (!f || !f->fs) return -1;
+    if (size == 0) return 0;
+    if (!buf) return -1;
+    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return -1;
+    const uint64_t capped = std::min<uint64_t>(
+        size, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
     try {
         return static_cast<int64_t>(
-            f->fs->read(f->inode_num, buf, size, static_cast<int64_t>(offset)));
+            f->fs->read(f->inode_num, buf, static_cast<size_t>(capped),
+                        static_cast<int64_t>(offset)));
     } catch (...) { return -1; }
 }
 
-void dwarfs_close_file(dwarfs_file_t* f) { delete f; }
+void dwarfs_close_file(dwarfs_file_t* f) {
+    try { delete f; } catch (...) {}
+}

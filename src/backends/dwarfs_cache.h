@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <list>
 #include <mutex>
+#include <memory>
+#include <atomic>
 #include <cstring>
 
 // ------------------------------------------------------------------
@@ -76,20 +78,24 @@ public:
     // stat：优先 metadata cache
     // --------------------------------------------------------------
     int stat(const std::string &path, DwarfsStat *out) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        auto it = meta_.find(path);
-        if (it != meta_.end()) {
-            // LRU touch
-            meta_lru_.splice(meta_lru_.begin(), meta_lru_, it->second.lru_it);
-            *out = it->second.st;
-            return 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = meta_.find(path);
+            if (it != meta_.end()) {
+                meta_lru_.splice(meta_lru_.begin(), meta_lru_, it->second.lru_it);
+                *out = it->second.st;
+                return 0;
+            }
         }
-        // miss：调 dwarfs
+        // miss：在锁外调 dwarfs，避免阻塞其他线程命中缓存
         DwarfsStat st{};
         if (reinterpret_cast<int (*)(void *, const char *, void *)>(api_.stat)(fs_, path.c_str(), &st) != 0)
             return -1;
         *out = st;
-        put_meta_locked(path, st);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            put_meta_locked(path, st);
+        }
         return 0;
     }
 
@@ -113,60 +119,56 @@ public:
         }
 
         // 2. 锁外：dwarfs 实际读取（open/read/close，可并行）
-        //    先取 stat（metadata cache 优先，miss 才调 dwarfs）
+        //    先取 stat（metadata cache 优先，miss 在锁外调 dwarfs）
         DwarfsStat st{};
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            auto mit = meta_.find(path);
-            if (mit != meta_.end()) {
-                st = mit->second.st;
-            } else if (reinterpret_cast<int (*)(void *, const char *, void *)>(api_.stat)(fs_, path.c_str(), &st) == 0) {
-                put_meta_locked(path, st);
-            } else {
-                return -1;
-            }
+        if (stat(path, &st) != 0) {
+            return -1;
         }
 
         bool cacheable = (st.type == 0100000 &&
                           st.size > 0 && st.size <= data_max_per_file);
         if (!cacheable || data_max_bytes == 0) {
-            // 大文件/目录：优先 handle cache，未命中临时打开（句柄 LRU 复用）
-            void *fh = nullptr;
-            bool own = false;
+            // 大文件/目录：优先 handle cache（shared_ptr 保护生命周期，防并发淘汰 UAF）
+            std::shared_ptr<void> fh_guard;
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 auto hit = handles_.find(path);
                 if (hit != handles_.end()) {
-                    fh = hit->second.handle;
+                    fh_guard = hit->second.handle;
                     handles_lru_.splice(handles_lru_.begin(), handles_lru_,
                                         hit->second.lru_it);
                 }
             }
-            if (!fh) {
-                fh = reinterpret_cast<void *(*)(void *, const char *)>(api_.open_file)(fs_, path.c_str());
-                if (!fh) return -1;
-                own = true;
+            if (!fh_guard) {
+                void *raw = reinterpret_cast<void *(*)(void *, const char *)>(api_.open_file)(fs_, path.c_str());
+                if (!raw) return -1;
+                auto close_fn = reinterpret_cast<void (*)(void *)>(api_.close_file);
+                fh_guard = std::shared_ptr<void>(raw, [close_fn](void *p) {
+                    if (p && close_fn) close_fn(p);
+                });
             }
-            int64_t rd = reinterpret_cast<int64_t (*)(void *, char *, uint64_t, uint64_t)>(api_.read)(fh, buf, size, offset);
-            if (own)
-                reinterpret_cast<void (*)(void *)>(api_.close_file)(fh);
-            return rd;
+            return reinterpret_cast<int64_t (*)(void *, char *, uint64_t, uint64_t)>(api_.read)(
+                fh_guard.get(), buf, size, offset);
         }
 
-        // 3. 小文件：整文件读入（锁外，并行）
+        // 3. 小文件：整文件循环读入（锁外，并行；循环补齐短读）
         std::vector<char> content((size_t)st.size);
         void *fh = reinterpret_cast<void *(*)(void *, const char *)>(api_.open_file)(fs_, path.c_str());
         if (!fh) return -1;
-        int64_t rd = reinterpret_cast<int64_t (*)(void *, char *, uint64_t, uint64_t)>(api_.read)(fh, content.data(), st.size, 0);
-        reinterpret_cast<void (*)(void *)>(api_.close_file)(fh);
-        if (rd != (int64_t)st.size) {
-            // 读失败：退化为直接读
-            if (rd > 0) {
-                uint64_t n = std::min<uint64_t>(size, (uint64_t)rd > offset ? (uint64_t)rd - offset : 0);
-                if (n > 0 && offset < (uint64_t)rd)
-                    memcpy(buf, content.data() + offset, n);
-                return (int64_t)n;
+        uint64_t total_rd = 0;
+        bool read_failed = false;
+        while (total_rd < st.size) {
+            int64_t rd = reinterpret_cast<int64_t (*)(void *, char *, uint64_t, uint64_t)>(api_.read)(
+                fh, content.data() + total_rd, st.size - total_rd, total_rd);
+            if (rd < 0) {
+                read_failed = true;
+                break;
             }
+            if (rd == 0) break;
+            total_rd += static_cast<uint64_t>(rd);
+        }
+        reinterpret_cast<void (*)(void *)>(api_.close_file)(fh);
+        if (read_failed || total_rd != st.size) {
             return -1;
         }
 
@@ -178,7 +180,7 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (data_bytes_ + st.size <= data_max_bytes)
+            if (data_bytes_.load(std::memory_order_relaxed) + st.size <= data_max_bytes)
                 put_data_locked(path, std::move(content));
             // 容量满则不缓存（content 自动释放）
         }
@@ -186,37 +188,58 @@ public:
     }
 
     // --------------------------------------------------------------
-    // 缓存句柄（供重复读同一文件时保持打开）
+    // 缓存句柄（供重复读同一文件时保持打开；open/close 均在锁外）
     // --------------------------------------------------------------
     void cache_handle(const std::string &path) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (handles_.find(path) != handles_.end()) return;
-        void *fh = reinterpret_cast<void *(*)(void *, const char *)>(api_.open_file)(fs_, path.c_str());
-        if (!fh) return;
-        put_handle_locked(path, fh);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (handles_.find(path) != handles_.end()) return;
+        }
+        void *raw = reinterpret_cast<void *(*)(void *, const char *)>(api_.open_file)(fs_, path.c_str());
+        if (!raw) return;
+        auto close_fn = reinterpret_cast<void (*)(void *)>(api_.close_file);
+        std::shared_ptr<void> fh_guard(raw, [close_fn](void *p) {
+            if (p && close_fn) close_fn(p);
+        });
+        std::vector<std::shared_ptr<void>> evicted;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (handles_.find(path) != handles_.end()) {
+                evicted.push_back(std::move(fh_guard));
+            } else {
+                put_handle_locked(path, std::move(fh_guard), evicted);
+            }
+        }
     }
 
     // --------------------------------------------------------------
     // 失效（文件变化/删除时调用）
     // --------------------------------------------------------------
     void invalidate(const std::string &path) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        erase_locked(path);
+        std::shared_ptr<void> doomed;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            doomed = erase_locked(path);
+        }
     }
 
     void clear() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        for (auto &kv : handles_) reinterpret_cast<void (*)(void *)>(api_.close_file)(kv.second.handle);
-        handles_.clear();
-        handles_lru_.clear();
-        meta_.clear();
-        meta_lru_.clear();
-        data_.clear();
-        data_lru_.clear();
-        data_bytes_ = 0;
+        std::vector<std::shared_ptr<void>> doomed;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            doomed.reserve(handles_.size());
+            for (auto &kv : handles_) doomed.push_back(std::move(kv.second.handle));
+            handles_.clear();
+            handles_lru_.clear();
+            meta_.clear();
+            meta_lru_.clear();
+            data_.clear();
+            data_lru_.clear();
+            data_bytes_.store(0, std::memory_order_relaxed);
+        }
     }
 
-    size_t data_bytes() const { return data_bytes_; }
+    size_t data_bytes() const { return data_bytes_.load(std::memory_order_relaxed); }
 
 private:
     DwarfsApi api_;
@@ -232,7 +255,7 @@ private:
 
     // handle LRU
     struct HandleEntry {
-        void *handle;
+        std::shared_ptr<void> handle;
         std::list<std::string>::iterator lru_it;
     };
     std::unordered_map<std::string, HandleEntry> handles_;
@@ -245,7 +268,7 @@ private:
     };
     std::unordered_map<std::string, DataEntry> data_;
     std::list<std::string> data_lru_;
-    size_t data_bytes_ = 0;
+    std::atomic<size_t> data_bytes_{0};
 
     std::mutex mtx_;
 
@@ -265,44 +288,49 @@ private:
         }
     }
 
-    void put_handle_locked(const std::string &path, void *fh) {
+    void put_handle_locked(const std::string &path, std::shared_ptr<void> fh,
+                           std::vector<std::shared_ptr<void>> &evicted) {
         handles_lru_.push_front(path);
-        handles_[path] = {fh, handles_lru_.begin()};
+        handles_[path] = {std::move(fh), handles_lru_.begin()};
         while (handles_.size() > handle_capacity) {
             std::string victim = handles_lru_.back();
             handles_lru_.pop_back();
             auto vit = handles_.find(victim);
             if (vit != handles_.end()) {
-                reinterpret_cast<void (*)(void *)>(api_.close_file)(vit->second.handle);
+                evicted.push_back(std::move(vit->second.handle));
                 handles_.erase(vit);
             }
         }
     }
 
     void put_data_locked(const std::string &path, std::vector<char> &&content) {
+        size_t cur = data_bytes_.load(std::memory_order_relaxed);
         auto it = data_.find(path);
         if (it != data_.end()) {
-            data_bytes_ -= it->second.content.size();
+            cur -= it->second.content.size();
             it->second.content = std::move(content);
-            data_bytes_ += it->second.content.size();
+            cur += it->second.content.size();
+            data_bytes_.store(cur, std::memory_order_relaxed);
             data_lru_.splice(data_lru_.begin(), data_lru_, it->second.lru_it);
             return;
         }
         data_lru_.push_front(path);
         data_[path] = {std::move(content), data_lru_.begin()};
-        data_bytes_ += data_[path].content.size();
-        while (data_bytes_ > data_max_bytes && !data_lru_.empty()) {
+        cur += data_[path].content.size();
+        while (cur > data_max_bytes && !data_lru_.empty()) {
             std::string victim = data_lru_.back();
             data_lru_.pop_back();
             auto vit = data_.find(victim);
             if (vit != data_.end()) {
-                data_bytes_ -= vit->second.content.size();
+                cur -= vit->second.content.size();
                 data_.erase(vit);
             }
         }
+        data_bytes_.store(cur, std::memory_order_relaxed);
     }
 
-    void erase_locked(const std::string &path) {
+    std::shared_ptr<void> erase_locked(const std::string &path) {
+        std::shared_ptr<void> doomed;
         auto mit = meta_.find(path);
         if (mit != meta_.end()) {
             meta_lru_.erase(mit->second.lru_it);
@@ -311,14 +339,17 @@ private:
         auto hit = handles_.find(path);
         if (hit != handles_.end()) {
             handles_lru_.erase(hit->second.lru_it);
-            reinterpret_cast<void (*)(void *)>(api_.close_file)(hit->second.handle);
+            doomed = std::move(hit->second.handle);
             handles_.erase(hit);
         }
         auto dit = data_.find(path);
         if (dit != data_.end()) {
             data_lru_.erase(dit->second.lru_it);
-            data_bytes_ -= dit->second.content.size();
+            const size_t cur = data_bytes_.load(std::memory_order_relaxed);
+            const size_t sz = dit->second.content.size();
+            data_bytes_.store(cur >= sz ? cur - sz : 0, std::memory_order_relaxed);
             data_.erase(dit);
         }
+        return doomed;
     }
 };
