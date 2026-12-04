@@ -6,4 +6,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m json.tool cmake/package-licenses.json >/dev/null
+      - run: python3 -m json.tool src/dwarfs/prebuilt-reader.json >/dev/null
       - run: python3 -m py_compile scripts/fetch_third_party_full.py

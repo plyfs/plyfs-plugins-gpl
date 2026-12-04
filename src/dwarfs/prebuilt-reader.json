@@ -1,0 +1,9 @@
+{
+  "repo": "plyfs/plyfs-plugins-gpl",
+  "release_tag": "dwarfs-reader-v0.15.6-r1",
+  "asset_name": "dwarfs.dll",
+  "upstream_repo": "mhx/dwarfs",
+  "upstream_version": "0.15.6",
+  "upstream_commit": "a566e54d37c323d725fa16574f74218eccf7fa4d",
+  "sha256": ""
+}

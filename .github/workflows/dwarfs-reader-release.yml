@@ -1,0 +1,131 @@
+name: Build & Release DwarFS Reader DLL
+on:
+  push:
+    tags:
+      - 'dwarfs-reader-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to publish (e.g. dwarfs-reader-v0.15.6-r1)
+        required: false
+        default: ''
+      publish_release:
+        description: Publish GitHub Release with dwarfs.dll + SHA-256 + GPL-3.0 notice
+        type: boolean
+        required: false
+        default: false
+permissions:
+  contents: write
+jobs:
+  build-reader:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: meta
+        shell: pwsh
+        run: |
+          $cfg = Get-Content -LiteralPath 'src/dwarfs/prebuilt-reader.json' -Raw | ConvertFrom-Json
+          $upstreamCommit = [string]$cfg.upstream_commit
+          $upstreamVersion = [string]$cfg.upstream_version
+          $tag = ''
+          $publish = 'false'
+          if ($env:GITHUB_REF -like 'refs/tags/dwarfs-reader-v*') {
+            $tag = $env:GITHUB_REF_NAME
+            $publish = 'true'
+          } elseif ('${{ inputs.publish_release }}' -eq 'true' -and -not [string]::IsNullOrWhiteSpace('${{ inputs.release_tag }}')) {
+            $tag = '${{ inputs.release_tag }}'.Trim()
+            $publish = 'true'
+          }
+          "upstream_commit=$upstreamCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "upstream_version=$upstreamVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - uses: actions/checkout@v4
+        with:
+          repository: mhx/dwarfs
+          ref: ${{ steps.meta.outputs.upstream_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: upstream-dwarfs
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build static MSVC x64 dwarfs.dll
+        shell: pwsh
+        run: |
+          ./src/dwarfs/build_release_reader.ps1 -DwarfsSource upstream-dwarfs `
+            -BuildRoot reader-work -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
+      - name: Verify PE architecture, imports, exports, and section smoke test
+        shell: pwsh
+        run: |
+          $reader = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
+          $headers = dumpbin /headers $reader
+          if ($LASTEXITCODE -ne 0 -or -not ($headers -match '^\s+8664 machine \(x64\)')) { throw 'dwarfs.dll must be x64 PE' }
+          $deps = dumpbin /dependents $reader
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $deps | Out-Host
+          $exports = dumpbin /exports $reader
+          if ($LASTEXITCODE -ne 0 -or -not ($exports -match '\bdwarfs_open_section$') -or -not ($exports -match '\bdwarfs_get_stats$')) {
+            throw 'dwarfs.dll missing required dwarfs_open_section or dwarfs_get_stats exports'
+          }
+          cl.exe /nologo /EHsc /MT /I src/dwarfs tests/test_dwarfs_release_reader.cpp `
+            /Foreader-work/reader-smoke.obj /Fereader-work/reader-smoke.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./reader-work/reader-smoke.exe $reader tests/fixtures/nested.dwarfs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package versioned release assets
+        id: pkg
+        shell: pwsh
+        run: |
+          $dist = 'dist-reader'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $distAbs = (Resolve-Path -LiteralPath $dist).Path
+          $srcDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
+          $dstDll = Join-Path $distAbs 'dwarfs.dll'
+          Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
+          $sha = (Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $dstDll).Length
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText((Join-Path $distAbs 'dwarfs.dll.sha256'), "$sha *dwarfs.dll`n", $utf8NoBom)
+          if (Test-Path -LiteralPath 'upstream-dwarfs/LICENSE') {
+            Copy-Item -LiteralPath 'upstream-dwarfs/LICENSE' -Destination (Join-Path $distAbs 'COPYING.GPL-3.0.txt') -Force
+          }
+          $manifest = [ordered]@{
+            repo = $env:GITHUB_REPOSITORY
+            release_tag = '${{ steps.meta.outputs.release_tag }}'
+            asset_name = 'dwarfs.dll'
+            upstream_repo = 'mhx/dwarfs'
+            upstream_version = '${{ steps.meta.outputs.upstream_version }}'
+            upstream_commit = '${{ steps.meta.outputs.upstream_commit }}'
+            plugins_gpl_commit = $env:GITHUB_SHA
+            sha256 = $sha
+            size_bytes = $size
+            runner = 'windows-2025'
+            built_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          }
+          [IO.File]::WriteAllText((Join-Path $distAbs 'dwarfs-reader-manifest.json'), ($manifest | ConvertTo-Json -Depth 4) + "`n", $utf8NoBom)
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size_bytes=$size" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Packaged dwarfs.dll ($size bytes) SHA-256=$sha"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dwarfs-reader-windows-x64
+          path: dist-reader/*
+          if-no-files-found: error
+      - name: Publish DwarFS reader release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: DwarFS Section Reader ${{ steps.meta.outputs.release_tag }}
+          body: |
+            Precompiled static MSVC x64 `dwarfs.dll` (DwarFS C-ABI section reader) for PlyFS Full-GPL Windows builds.
+
+            - **Upstream**: `mhx/dwarfs` v${{ steps.meta.outputs.upstream_version }} (`${{ steps.meta.outputs.upstream_commit }}`)
+            - **License**: GPL-3.0-or-later (`COPYING.GPL-3.0.txt` included)
+            - **SHA-256 (`dwarfs.dll`)**: `${{ steps.pkg.outputs.sha256 }}`
+            - **Size**: `${{ steps.pkg.outputs.size_bytes }}` bytes
+          files: dist-reader/*
