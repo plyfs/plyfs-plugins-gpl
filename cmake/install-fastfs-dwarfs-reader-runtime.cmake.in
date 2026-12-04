@@ -64,6 +64,17 @@ list(REMOVE_DUPLICATES _fastfs_dwarfs_runtime_directories)
 # Do not let an unrelated developer PATH satisfy or silently supply a package
 # dependency. The install prefix, explicitly selected Dwarfs runtime dirs, and
 # Windows system directory are the complete resolution boundary.
+# Once a direct dependency resolves inside Windows/System32 (e.g. shell32.dll),
+# stop recursing into OS-internal OneCore/Server-2025 delay-load graphs via
+# POST_EXCLUDE_REGEXES while keeping all non-System32 DLLs strictly checked.
+set(_fastfs_dwarfs_pre_exclude_regexes
+    "^[Aa][Pp][Ii]-[Mm][Ss]-"
+    "^[Ee][Xx][Tt]-[Mm][Ss]-"
+)
+set(_fastfs_dwarfs_post_exclude_regexes
+    "^[A-Za-z]:/[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Tt][Ee][Mm]32/"
+    "^[A-Za-z]:/[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Ww][Oo][Ww]64/"
+)
 list(JOIN _fastfs_dwarfs_runtime_directories ";" _fastfs_dwarfs_runtime_path)
 set(ENV{PATH} "${_fastfs_dwarfs_runtime_path}")
 file(GET_RUNTIME_DEPENDENCIES
@@ -72,8 +83,8 @@ file(GET_RUNTIME_DEPENDENCIES
     UNRESOLVED_DEPENDENCIES_VAR _fastfs_dwarfs_unresolved
     CONFLICTING_DEPENDENCIES_PREFIX _fastfs_dwarfs_conflicts
     DIRECTORIES ${_fastfs_dwarfs_runtime_directories}
-    PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-[Ww][Ii][Nn]-"
-                        "^[Ee][Xx][Tt]-[Mm][Ss]-[Ww][Ii][Nn]-"
+    PRE_EXCLUDE_REGEXES ${_fastfs_dwarfs_pre_exclude_regexes}
+    POST_EXCLUDE_REGEXES ${_fastfs_dwarfs_post_exclude_regexes}
 )
 if(_fastfs_dwarfs_unresolved)
     message(FATAL_ERROR
@@ -148,8 +159,8 @@ file(GET_RUNTIME_DEPENDENCIES
     UNRESOLVED_DEPENDENCIES_VAR _fastfs_dwarfs_package_unresolved
     CONFLICTING_DEPENDENCIES_PREFIX _fastfs_dwarfs_package_conflicts
     DIRECTORIES ${_fastfs_dwarfs_package_directories}
-    PRE_EXCLUDE_REGEXES "^[Aa][Pp][Ii]-[Mm][Ss]-[Ww][Ii][Nn]-"
-                        "^[Ee][Xx][Tt]-[Mm][Ss]-[Ww][Ii][Nn]-"
+    PRE_EXCLUDE_REGEXES ${_fastfs_dwarfs_pre_exclude_regexes}
+    POST_EXCLUDE_REGEXES ${_fastfs_dwarfs_post_exclude_regexes}
 )
 if(_fastfs_dwarfs_package_unresolved OR
    _fastfs_dwarfs_package_conflicts_FILENAMES)
