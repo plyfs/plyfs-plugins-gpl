@@ -1,5 +1,7 @@
 #include "dwarfs_backend.h"
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <cwctype>
 #include <mutex>
@@ -80,43 +82,254 @@ std::wstring DwarfsBackend::to_lower(const std::wstring &s) {
     return r;
 }
 
-/// 枚举 parent 目录（空串 = 根），填充 dir_cache_；
+uint64_t DwarfsBackend::now_ms() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+static bool read_backend_env_u64(const wchar_t *name, uint64_t *out) {
+    wchar_t buf[64]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, static_cast<DWORD>(std::size(buf)));
+    if (n == 0 || n >= std::size(buf)) return false;
+    uint64_t val = 0;
+    bool has_digit = false;
+    for (DWORD i = 0; i < n; ++i) {
+        const wchar_t ch = buf[i];
+        if (ch == L' ' || ch == L'\t') continue;
+        if (ch < L'0' || ch > L'9') return false;
+        has_digit = true;
+        const uint64_t d = static_cast<uint64_t>(ch - L'0');
+        if (val > (UINT64_MAX - d) / 10ULL) return false;
+        val = val * 10ULL + d;
+    }
+    if (!has_digit) return false;
+    *out = val;
+    return true;
+}
+
+void DwarfsBackend::apply_env_cache_limits() {
+    uint64_t val = 0;
+    if (read_backend_env_u64(L"PLYFS_DIR_CACHE_MAX_ENTRIES", &val)) {
+        dir_max_entries_ = static_cast<size_t>(std::clamp<uint64_t>(val, 1024ULL, 2000000ULL));
+    }
+    if (read_backend_env_u64(L"PLYFS_NEG_CACHE_MAX_ENTRIES", &val)) {
+        neg_max_entries_ = static_cast<size_t>(std::clamp<uint64_t>(val, 256ULL, 500000ULL));
+    }
+    if (read_backend_env_u64(L"PLYFS_CACHE_IDLE_TTL_SEC", &val)) {
+        const uint64_t clamped = std::min<uint64_t>(val, 86400ULL);
+        neg_ttl_ms_ = (clamped == 0) ? 0 : std::min<uint64_t>(clamped, 60ULL) * 1000ULL;
+    }
+    if (read_backend_env_u64(L"PLYFS_DWARFS_DATA_CACHE_MB", &val)) {
+        has_env_data_cache_override_ = true;
+        const size_t mb = static_cast<size_t>(std::min<uint64_t>(val, 2048ULL));
+        cache_.set_data_max_bytes(mb * 1024ULL * 1024ULL);
+    } else if (!section_mode_ &&
+               read_backend_env_u64(L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", &val)) {
+        const size_t mb = static_cast<size_t>(std::min<uint64_t>(val, 2048ULL));
+        cache_.set_data_max_bytes(mb * 1024ULL * 1024ULL);
+    }
+    if (read_backend_env_u64(L"PLYFS_DWARFS_SMALL_FILE_MAX_KB", &val)) {
+        const size_t kb = static_cast<size_t>(std::min<uint64_t>(val, 32768ULL));
+        cache_.set_data_max_per_file(kb * 1024ULL);
+    }
+}
+
+void DwarfsBackend::configure_cache(const BackendCacheHints &hints) {
+    if (hints.has_idle_ttl_sec) {
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        neg_ttl_ms_ = (hints.idle_ttl_sec == 0)
+            ? 0
+            : std::min<uint64_t>(hints.idle_ttl_sec, 60ULL) * 1000ULL;
+    }
+    if (section_mode_ && hints.prefer_zero_data_cache) {
+        cache_.set_data_max_bytes(0);
+        return;
+    }
+    // 显式 PLYFS_DWARFS_DATA_CACHE_MB 环境变量优先于前端默认提示
+    if (has_env_data_cache_override_) return;
+    if (hints.prefer_zero_data_cache) {
+        cache_.set_data_max_bytes(0);
+    } else if (hints.has_data_cache_mb) {
+        const size_t mb = std::min<size_t>(hints.data_cache_mb, 2048ULL);
+        cache_.set_data_max_bytes(mb * 1024ULL * 1024ULL);
+    }
+}
+
+void DwarfsBackend::set_metadata_cache_limits(size_t dir_max_entries, size_t neg_max_entries) {
+    std::lock_guard<std::mutex> lk(cache_mutex_);
+    dir_max_entries_ = dir_max_entries;
+    neg_max_entries_ = neg_max_entries;
+    while (dir_total_entries_ > dir_max_entries_ && dir_lru_.size() > 1) {
+        const std::wstring victim = dir_lru_.back();
+        dir_lru_.pop_back();
+        auto vit = dir_cache_.find(victim);
+        if (vit != dir_cache_.end()) {
+            const size_t sz = vit->second.children.size();
+            dir_total_entries_ = (dir_total_entries_ >= sz) ? (dir_total_entries_ - sz) : 0;
+            dir_cache_.erase(vit);
+        }
+    }
+    if (dir_max_entries_ == 0) {
+        dir_cache_.clear();
+        dir_lru_.clear();
+        dir_total_entries_ = 0;
+    }
+    while (neg_cache_.size() > neg_max_entries_ && !neg_lru_.empty()) {
+        const std::wstring victim = neg_lru_.back();
+        neg_lru_.pop_back();
+        neg_cache_.erase(victim);
+    }
+}
+
+void DwarfsBackend::trim_idle_caches(uint64_t idle_sec) {
+    const uint64_t idle_ms = idle_sec * 1000ULL;
+    cache_.trim_idle(idle_ms);
+    if (fp_trim_idle && fs_) {
+        fp_trim_idle(fs_, idle_sec);
+    }
+
+    const uint64_t now = now_ms();
+    std::lock_guard<std::mutex> lk(cache_mutex_);
+    if (idle_ms == 0) {
+        dir_cache_.clear();
+        dir_lru_.clear();
+        dir_total_entries_ = 0;
+        neg_cache_.clear();
+        neg_lru_.clear();
+        return;
+    }
+    while (!dir_lru_.empty()) {
+        const std::wstring &victim = dir_lru_.back();
+        auto it = dir_cache_.find(victim);
+        if (it == dir_cache_.end()) {
+            dir_lru_.pop_back();
+            continue;
+        }
+        if (now >= it->second.last_access_ms && (now - it->second.last_access_ms) >= idle_ms) {
+            const size_t sz = it->second.children.size();
+            dir_total_entries_ = (dir_total_entries_ >= sz) ? (dir_total_entries_ - sz) : 0;
+            dir_cache_.erase(it);
+            dir_lru_.pop_back();
+        } else {
+            break;
+        }
+    }
+    const uint64_t neg_cutoff = (neg_ttl_ms_ > 0) ? std::min<uint64_t>(idle_ms, neg_ttl_ms_) : idle_ms;
+    while (!neg_lru_.empty()) {
+        const std::wstring &victim = neg_lru_.back();
+        auto it = neg_cache_.find(victim);
+        if (it == neg_cache_.end()) {
+            neg_lru_.pop_back();
+            continue;
+        }
+        if (now >= it->second.last_access_ms && (now - it->second.last_access_ms) >= neg_cutoff) {
+            neg_cache_.erase(it);
+            neg_lru_.pop_back();
+        } else {
+            break;
+        }
+    }
+}
+
+DwarfsBackend::BackendCacheStats DwarfsBackend::cache_stats() const {
+    BackendCacheStats s;
+    {
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        s.dir_cache_dirs = dir_cache_.size();
+        s.dir_cache_entries = dir_total_entries_;
+        s.dir_cache_max_entries = dir_max_entries_;
+        s.neg_cache_entries = neg_cache_.size();
+        s.neg_cache_max_entries = neg_max_entries_;
+    }
+    s.dwarfs_cache = cache_.stats();
+    return s;
+}
+
+/// 枚举 parent 目录（空串 = 根），填充紧凑有界 dir_cache_；
 /// 返回 name（大小写不敏感）在目录中的实际大小写，不存在返回空串。
 std::wstring DwarfsBackend::find_child_case(const std::wstring &parent,
                                             const std::wstring &name) {
-    std::wstring pkey = to_lower(parent);
+    const std::wstring pkey = to_lower(parent);
+    const std::wstring nkey = to_lower(name);
+    const uint64_t now = now_ms();
+
+    auto lookup_sorted = [](const std::vector<std::pair<std::wstring, std::wstring>> &vec,
+                            const std::wstring &key) -> std::wstring {
+        auto it = std::lower_bound(
+            vec.begin(), vec.end(), key,
+            [](const std::pair<std::wstring, std::wstring> &elem, const std::wstring &k) {
+                return elem.first < k;
+            });
+        if (it != vec.end() && it->first == key) {
+            return it->second;
+        }
+        return L"";
+    };
+
     {
-        std::shared_lock lk(cache_mutex_);
+        std::lock_guard<std::mutex> lk(cache_mutex_);
         auto it = dir_cache_.find(pkey);
         if (it != dir_cache_.end()) {
-            auto jt = it->second.find(to_lower(name));
-            return (jt != it->second.end()) ? jt->second : L"";
+            it->second.last_access_ms = now;
+            dir_lru_.splice(dir_lru_.begin(), dir_lru_, it->second.lru_it);
+            return lookup_sorted(it->second.children, nkey);
         }
     }
 
-    // 缓存未命中：枚举整个目录（一次性填充，供后续兄弟路径复用）
+    // 缓存未命中：锁外枚举整个目录并构造紧凑有序表
     std::string utf8;
     if (!to_dwarfs_path(parent, &utf8)) return L"";
     auto *dir = fp_opendir(fs_, utf8.c_str());
     if (!dir) return L"";
 
-    std::unordered_map<std::wstring, std::wstring> entries;
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
     dwarfs_dirent_t entry;
     int rrc = 0;
     while ((rrc = fp_readdir(dir, &entry)) > 0) {
         std::wstring wname;
         if (!utf8_to_wstring_checked(entry.name, &wname)) continue;
-        entries.emplace(to_lower(wname), std::move(wname));
+        std::wstring low = to_lower(wname);
+        entries.emplace_back(std::move(low), std::move(wname));
     }
     fp_closedir(dir);
     if (rrc < 0) return L"";
 
-    std::wstring match;
+    std::sort(entries.begin(), entries.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    entries.shrink_to_fit();
+    const std::wstring match = lookup_sorted(entries, nkey);
+
     {
-        std::unique_lock lk(cache_mutex_);
-        dir_cache_[pkey] = entries;
-        auto jt = entries.find(to_lower(name));
-        if (jt != entries.end()) match = jt->second;
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        if (dir_max_entries_ > 0) {
+            auto existing = dir_cache_.find(pkey);
+            if (existing != dir_cache_.end()) {
+                const size_t old_sz = existing->second.children.size();
+                dir_total_entries_ = (dir_total_entries_ >= old_sz) ? (dir_total_entries_ - old_sz) : 0;
+                dir_total_entries_ += entries.size();
+                existing->second.children = std::move(entries);
+                existing->second.last_access_ms = now;
+                dir_lru_.splice(dir_lru_.begin(), dir_lru_, existing->second.lru_it);
+            } else {
+                const size_t add_sz = entries.size();
+                dir_lru_.push_front(pkey);
+                dir_cache_.emplace(pkey, DirCacheEntry{std::move(entries), dir_lru_.begin(), now});
+                dir_total_entries_ += add_sz;
+            }
+            // 按总子项数淘汰旧目录；保留至少 1 个最近访问的大目录（单大目录豁免，防抖动）
+            while (dir_total_entries_ > dir_max_entries_ && dir_lru_.size() > 1) {
+                const std::wstring victim = dir_lru_.back();
+                dir_lru_.pop_back();
+                auto vit = dir_cache_.find(victim);
+                if (vit != dir_cache_.end()) {
+                    const size_t sz = vit->second.children.size();
+                    dir_total_entries_ = (dir_total_entries_ >= sz) ? (dir_total_entries_ - sz) : 0;
+                    dir_cache_.erase(vit);
+                }
+            }
+        }
     }
     return match;
 }
@@ -135,10 +348,22 @@ std::wstring DwarfsBackend::resolve_case(const std::wstring &path) {
     if (norm.empty()) return L"";
 
     const std::wstring norm_low = to_lower(norm);
-    // negative 缓存快查（确认不存在的路径）
+    const uint64_t now = now_ms();
+    // negative 缓存快查（有界 LRU + 短 TTL）
     {
-        std::shared_lock lk(cache_mutex_);
-        if (neg_cache_.count(norm_low)) return L"";
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        auto nit = neg_cache_.find(norm_low);
+        if (nit != neg_cache_.end()) {
+            if (neg_ttl_ms_ > 0 && now >= nit->second.last_access_ms &&
+                (now - nit->second.last_access_ms) >= neg_ttl_ms_) {
+                neg_lru_.erase(nit->second.lru_it);
+                neg_cache_.erase(nit);
+            } else {
+                nit->second.last_access_ms = now;
+                neg_lru_.splice(neg_lru_.begin(), neg_lru_, nit->second.lru_it);
+                return L"";
+            }
+        }
     }
 
     // 逐组件解析，每级用父目录的条目映射做大小写不敏感匹配
@@ -155,8 +380,22 @@ std::wstring DwarfsBackend::resolve_case(const std::wstring &path) {
         }
         std::wstring actual = find_child_case(resolved, comp);
         if (actual.empty()) {
-            std::unique_lock lk(cache_mutex_);
-            neg_cache_.insert(norm_low);
+            std::lock_guard<std::mutex> lk(cache_mutex_);
+            if (neg_max_entries_ > 0) {
+                auto nit = neg_cache_.find(norm_low);
+                if (nit != neg_cache_.end()) {
+                    nit->second.last_access_ms = now;
+                    neg_lru_.splice(neg_lru_.begin(), neg_lru_, nit->second.lru_it);
+                } else {
+                    neg_lru_.push_front(norm_low);
+                    neg_cache_.emplace(norm_low, NegCacheEntry{neg_lru_.begin(), now});
+                    while (neg_cache_.size() > neg_max_entries_ && !neg_lru_.empty()) {
+                        const std::wstring victim = neg_lru_.back();
+                        neg_lru_.pop_back();
+                        neg_cache_.erase(victim);
+                    }
+                }
+            }
             return L"";
         }
         resolved = resolved.empty() ? actual : resolved + L"\\" + actual;
@@ -231,6 +470,11 @@ bool DwarfsBackend::load_dll() {
     LOAD_AND_CHECK(fp_open_file,  "dwarfs_open_file",  PFN_dwarfs_open_file);
     LOAD_AND_CHECK(fp_read,       "dwarfs_read",       PFN_dwarfs_read);
     LOAD_AND_CHECK(fp_close_file, "dwarfs_close_file", PFN_dwarfs_close_file);
+    // 可选新版导出：支持全局空闲时联动回收 libdwarfs block_cache 与零开销运行态统计
+    fp_trim_idle = reinterpret_cast<PFN_dwarfs_trim_idle>(
+        GetProcAddress(dll_, "dwarfs_trim_idle"));
+    fp_get_stats = reinterpret_cast<PFN_dwarfs_get_stats>(
+        GetProcAddress(dll_, "dwarfs_get_stats"));
 
 #undef LOAD_AND_CHECK
     return true;
@@ -244,23 +488,68 @@ void DwarfsBackend::unload_dll() {
     fp_error = nullptr; fp_opendir = nullptr; fp_readdir = nullptr;
     fp_closedir = nullptr; fp_open_file = nullptr; fp_read = nullptr;
     fp_close_file = nullptr;
+    fp_trim_idle = nullptr;
+    fp_get_stats = nullptr;
+}
+
+std::string DwarfsBackend::format_cache_stats() const {
+    const DwarfsCacheStats l1 = cache_.stats();
+    char buf[512]{};
+    const double l1_mb = static_cast<double>(l1.data_bytes) / (1024.0 * 1024.0);
+    if (fp_get_stats && fs_) {
+        dwarfs_stats_t l2{};
+        if (fp_get_stats(fs_, &l2) == 0) {
+            const double l2_read_mb = static_cast<double>(l2.read_bytes) / (1024.0 * 1024.0);
+            const double l2_alloc_mb = static_cast<double>(l2.block_alloc_bytes_total) / (1024.0 * 1024.0);
+            const double l2_active_mb = static_cast<double>(l2.block_active_bytes) / (1024.0 * 1024.0);
+            const double l2_pooled_mb = static_cast<double>(l2.block_pooled_bytes) / (1024.0 * 1024.0);
+            std::snprintf(
+                buf, sizeof(buf),
+                "l1_ent=%zu l1_mb=%.1f l1_hit=%llu l1_miss=%llu l1_byp_lg=%llu l1_byp_pk=%llu l1_evict=%llu "
+                "l2_reads=%llu l2_read_mb=%.1f l2_blk_alloc=%llu l2_pool_hit=%llu l2_os_alloc=%llu l2_os_free=%llu "
+                "l2_alloc_mb=%.1f l2_active_mb=%.1f l2_pooled_mb=%.1f",
+                l1.data_entries, l1_mb,
+                static_cast<unsigned long long>(l1.l1_hits),
+                static_cast<unsigned long long>(l1.l1_misses),
+                static_cast<unsigned long long>(l1.l1_bypass_large),
+                static_cast<unsigned long long>(l1.l1_bypass_peek),
+                static_cast<unsigned long long>(l1.l1_evictions),
+                static_cast<unsigned long long>(l2.read_calls), l2_read_mb,
+                static_cast<unsigned long long>(l2.block_alloc_calls),
+                static_cast<unsigned long long>(l2.block_pool_hits),
+                static_cast<unsigned long long>(l2.block_os_allocs),
+                static_cast<unsigned long long>(l2.block_os_frees),
+                l2_alloc_mb, l2_active_mb, l2_pooled_mb);
+            return std::string(buf);
+        }
+    }
+    std::snprintf(
+        buf, sizeof(buf),
+        "l1_ent=%zu l1_mb=%.1f l1_hit=%llu l1_miss=%llu l1_byp_lg=%llu l1_byp_pk=%llu l1_evict=%llu",
+        l1.data_entries, l1_mb,
+        static_cast<unsigned long long>(l1.l1_hits),
+        static_cast<unsigned long long>(l1.l1_misses),
+        static_cast<unsigned long long>(l1.l1_bypass_large),
+        static_cast<unsigned long long>(l1.l1_bypass_peek),
+        static_cast<unsigned long long>(l1.l1_evictions));
+    return std::string(buf);
 }
 
 DwarfsBackend::DwarfsBackend(const std::wstring &image_path)
     : image_path_(image_path) {
+    apply_env_cache_limits();
     if (!load_dll()) return;
     fs_ = fp_open(image_path.c_str());
 }
 
 DwarfsBackend::DwarfsBackend(HANDLE verified_readonly_section, uint64_t size)
-    : image_path_(L"<verified-section>") {
+    : image_path_(L"<verified-section>")
+    , section_mode_(true) {
+    apply_env_cache_limits();
     if (!verified_readonly_section || verified_readonly_section == INVALID_HANDLE_VALUE ||
         !size || !load_dll()) return;
-    // 同一 Base 可以同时存在于多个用户进程；整文件 data cache 默认 512 MiB/
-    // Backend 且只在进程私有 heap 中，不能因共享压缩 section 就声称解码内容
-    // 也已共享。共享模式暂不保留这些额外的私有整文件副本，等持久解码 CAS
-    // 验收后再按对象域接入真正的共享 cache；路径式旧模式不改变。
-    cache_.data_max_bytes = 0;
+    // 同一 Base 可以同时存在于多个用户进程；共享模式禁用额外整文件私有 data cache。
+    cache_.set_data_max_bytes(0);
     // 不允许静默退回路径读取：共享域的源路径/权限可能与目标用户不同。
     if (!fp_open_section) { unload_dll(); return; }
     fs_ = fp_open_section(verified_readonly_section, size);
@@ -329,18 +618,23 @@ int DwarfsBackend::open(const std::wstring &path, FileHandle *out, bool writeabl
     std::string utf8;
     if (!to_dwarfs_path(resolved, &utf8)) return EINVAL;
 
-    // 目录：dwarfs 没有可用的目录文件句柄（readdir 走路径），
-    // 返回 is_dir 标记句柄。只读后端的目录句柄不需要数据访问。
-    dwarfs_stat_t st;
-    if (fp_stat(fs_, utf8.c_str(), &st) == 0 && st.type == DwarfsBackend::DWARFS_DIR) {
-        auto *h = new FileHandleInternal{std::move(utf8), true};
+    // 优先命中 metadata cache；目录无数据句柄，文件直接持有轻量 dwarfs_file*（零 OS 句柄）
+    ensure_cache();
+    DwarfsStat st{};
+    if (cache_.stat(utf8, &st) != 0) {
+        return ENOENT;
+    }
+    if (st.type == DwarfsBackend::DWARFS_DIR) {
+        auto *h = new FileHandleInternal{std::move(utf8), nullptr, 0, true};
         *out = h;
         return 0;
     }
 
-    // 文件：惰性句柄（仅记录路径，实际读取由 DwarfsCache 管理）
-    ensure_cache();
-    *out = new FileHandleInternal{std::move(utf8), false};
+    dwarfs_file *dfh = fp_open_file(fs_, utf8.c_str());
+    if (!dfh) {
+        return ENOENT;
+    }
+    *out = new FileHandleInternal{std::move(utf8), dfh, st.size, false};
     return 0;
 }
 
@@ -349,7 +643,10 @@ int DwarfsBackend::read(FileHandle fh, void *buf, size_t size, uint64_t offset,
     auto *h = static_cast<FileHandleInternal*>(fh);
     if (!h || h->is_dir) return EIO;
     ensure_cache();
-    int64_t n = cache_.read(h->path, static_cast<char*>(buf), size, offset);
+    int64_t n = h->dfh
+        ? cache_.read_with_handle(h->path, h->dfh, h->file_size,
+                                  static_cast<char*>(buf), size, offset)
+        : cache_.read(h->path, static_cast<char*>(buf), size, offset);
     if (n < 0) return EIO;
     *bytes_read = static_cast<size_t>(n);
     return 0;
@@ -358,8 +655,13 @@ int DwarfsBackend::read(FileHandle fh, void *buf, size_t size, uint64_t offset,
 int DwarfsBackend::write(FileHandle, const void*, size_t, uint64_t, size_t*) { return EROFS; }
 
 int DwarfsBackend::close(FileHandle fh) {
-    // 惰性句柄：无 dwarfs_file* 可关（缓存负责关闭）；仅释放包装
-    delete static_cast<FileHandleInternal*>(fh);
+    auto *h = static_cast<FileHandleInternal*>(fh);
+    if (h) {
+        if (h->dfh && fp_close_file) {
+            fp_close_file(h->dfh);
+        }
+        delete h;
+    }
     return 0;
 }
 

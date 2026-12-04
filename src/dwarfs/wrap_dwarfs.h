@@ -78,6 +78,34 @@ WRAP_API dwarfs_file_t* dwarfs_open_file(dwarfs_fs_t* fs, const char* path);
 WRAP_API int64_t        dwarfs_read(dwarfs_file_t* f, char* buf, uint64_t size, uint64_t offset);
 WRAP_API void           dwarfs_close_file(dwarfs_file_t* f);
 
+/* PL01 可选诊断导出：查询当前实例生效的 block_cache 配置与空闲回收 TTL */
+WRAP_API int            dwarfs_get_cache_config(dwarfs_fs_t* fs,
+                                                uint64_t* block_cache_max_bytes,
+                                                uint64_t* idle_ttl_sec,
+                                                int* alloc_mode_mmap);
+
+/* 可选诊断与空闲回收导出：查询解压并发线程数，以及在全局空闲时主动触发块缓存回收 */
+WRAP_API int            dwarfs_get_worker_count(dwarfs_fs_t* fs,
+                                                uint32_t* num_workers);
+WRAP_API int            dwarfs_trim_idle(dwarfs_fs_t* fs,
+                                         uint64_t idle_sec);
+
+/* 零开销运行态统计导出：跟踪读请求与 Pooled VirtualAlloc 块复用池命中情况 */
+typedef struct {
+    uint64_t read_calls;
+    uint64_t read_bytes;
+    uint64_t block_alloc_calls;
+    uint64_t block_pool_hits;
+    uint64_t block_os_allocs;
+    uint64_t block_os_frees;
+    uint64_t block_alloc_bytes_total;
+    uint64_t block_active_bytes;
+    uint64_t block_pooled_bytes;
+} dwarfs_stats_t;
+
+WRAP_API int            dwarfs_get_stats(dwarfs_fs_t* fs,
+                                         dwarfs_stats_t* out);
+
 #ifdef __cplusplus
 }
 #endif

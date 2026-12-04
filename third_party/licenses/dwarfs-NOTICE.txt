@@ -1,16 +1,23 @@
-Dwarfs Backend Plugin Notice (plugins/dwarfs-backend.dll)
+Dwarfs Backend Plugin & Optional Section Reader Notice (plugins/dwarfs-backend.dll, bin/dwarfs.dll)
 
 Engineering fact notice (does not constitute legal advice):
 - Package Mode Inclusion: `full` build mode only (excluded in `mit-only` builds).
-- Component: `plugins/dwarfs-backend.dll` links only `vfsbridge` and loads an
-  external `dwarfs.dll` section reader via `LoadLibraryW(L"dwarfs.dll")` at
-  runtime through the Dwarfs C ABI.
-- Default Distribution: The default `full` package does NOT bundle `dwarfs.dll`
-  unless built/installed with `-DUNIONFS_DWARFS_SECTION_READER_DLL=<path>`.
-- License: DwarFS / `dwarfs.dll` is licensed under GPL-3.0-or-later
-  (https://github.com/mhx/dwarfs), with multiple third-party runtime dependencies
-  (e.g., Boost, OpenSSL, fmt, xxHash, brotli, lz4, xz, zstd) when `dwarfs.dll`
-  and its recursive PE closure are packaged.
-- When redistributing `plugins/dwarfs-backend.dll` together with `dwarfs.dll`,
-  ensure corresponding source code availability, GPLv3 text, and all runtime
-  dependency notices are reviewed and included.
+- Component: `plugins/dwarfs-backend.dll` links only `vfsbridge` and loads
+  `dwarfs.dll` via `LoadLibraryW(L"dwarfs.dll")` at runtime through the Dwarfs C ABI.
+- Section Reader (`bin/dwarfs.dll`): Built from `src/dwarfs/wrap_dwarfs.{h,cpp}` +
+  `src/dwarfs/CMakeLists.txt` + `src/dwarfs/build_release_reader.ps1` against
+  unmodified upstream `mhx/dwarfs` `v0.15.6` (`a566e54d37c323d725fa16574f74218eccf7fa4d`)
+  using MSVC x64 `/MT` and vcpkg `x64-windows-static` (zero third-party runtime
+  DLLs; imports Windows system DLLs only: `WS2_32.dll`, `bcrypt.dll`,
+  `SHELL32.dll`, `KERNEL32.dll`, `ntdll.dll`).
+- License: DwarFS / `bin/dwarfs.dll` is licensed under GPL-3.0-or-later
+  (full text bundled in `licenses/plugins/dwarfs-GPL-3.0.txt` whenever
+  `bin/dwarfs.dll` is included).
+- Corresponding Source:
+  - Upstream DwarFS: https://github.com/mhx/dwarfs (`v0.15.6`, commit `a566e54d37c323d725fa16574f74218eccf7fa4d`)
+  - PlyFS C ABI wrapper & build scripts: `src/dwarfs/wrap_dwarfs.{h,cpp}`,
+    `src/dwarfs/CMakeLists.txt`, `src/dwarfs/build_release_reader.ps1` in
+    https://github.com/plyfs/plyfs-plugins-gpl
+  - Static third-party dependencies linked into `dwarfs.dll` are governed by
+    upstream `mhx/dwarfs` `vcpkg.json` (e.g., Boost, Folly, fmt, xxHash,
+    OpenSSL/bcrypt, brotli, lz4, xz, zstd).

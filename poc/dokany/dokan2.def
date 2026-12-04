@@ -1,6 +1,7 @@
 LIBRARY dokan2.dll
 EXPORTS
     DokanInit
+    DokanIsNameInExpression
     DokanMain
     DokanRemoveMountPoint
     DokanShutdown

@@ -11,6 +11,7 @@
  * 隔离了 GPLv3+例外 的许可证影响。Overlay Engine / Backend 保持独立。
  */
 
+#include "../../contracts/fastfs_runtime_contract.h"
 #include "../../vfsbridge/vfsbridge.h"
 #include "../../vfsbridge/view_mutation.h"
 #include "../../unionfs/overlay_view_source.h"
@@ -26,6 +27,7 @@
 #include <atomic>
 #include <cerrno>
 #include <mutex>
+#include <thread>
 
 // ------------------------------------------------------------------
 // WinFspFrontend
@@ -35,11 +37,22 @@ public:
     WinFspFrontend(const FrontendConfig &config)
         : config_(config) {
         ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        trim_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         mutation_dispatcher_ = std::make_shared<ViewMutationDispatcher>();
     }
 
     ~WinFspFrontend() override {
         unmount();
+        stop_idle_trim_thread();
+        if (trim_stop_event_) {
+            CloseHandle(trim_stop_event_);
+            trim_stop_event_ = nullptr;
+        }
+        if (stop_event_) {
+            CloseHandle(stop_event_);
+            stop_event_ = nullptr;
+        }
         if (ready_event_) {
             CloseHandle(ready_event_);
             ready_event_ = nullptr;
@@ -47,10 +60,21 @@ public:
     }
 
     int mount() override {
-        // WinFsp 服务模式下，mount 在 run() 的 SvcStart 中完成
-        // 这里仅验证参数
-        if (config_.upper_path.empty()) {
+        // 参数校验：只读挂载（显式 READ_ONLY，或仅提供 lower 而未传 upper）走零盘写入；
+        // 可写挂载或未提供 lower 源时保持要求 upper_path 非空（兼容 SL-8 参数契约）。
+        const bool has_lower =
+            !config_.lower_path.empty() || !config_.lower_paths.empty();
+        const bool flag_readonly =
+            (config_.mount_flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0;
+        read_only_ = flag_readonly ||
+                     (config_.upper_path.empty() && has_lower &&
+                      !config_.single_layer_writable);
+        if (!read_only_ && config_.upper_path.empty()) {
             error_ = "WinFsp: upper_path 不能为空";
+            return 1;
+        }
+        if (read_only_ && !has_lower) {
+            error_ = "WinFsp: 只读挂载必须指定 lower 源";
             return 1;
         }
         if (config_.mount_point.empty()) {
@@ -58,7 +82,9 @@ public:
             return 1;
         }
         ResetEvent(ready_event_);
+        ResetEvent(stop_event_);
         ready_result_ = EINPROGRESS;
+        stop_requested_ = false;
         {
             std::lock_guard<std::mutex> lock(mutation_mutex_);
             if (!mutation_dispatcher_)
@@ -73,35 +99,79 @@ public:
         if (!mounted_)
             return 1;
 
-        g_instance = this;
-        NTSTATUS result = FspServiceRun(L"unionfs-win",
-                                        &WinFspFrontend::svc_start,
-                                        &WinFspFrontend::svc_stop,
-                                        nullptr);
-        service_ = nullptr;
-        if (ready_result_ == EINPROGRESS)
+        // 直接使用 FspFileSystemStartDispatcher + 实例级 stop_event_，
+        // 避免 FspServiceRun + 静态单例带来的单挂载限制、信号劫持与停止竞态。
+        enable_backup_restore_privileges();
+
+        std::vector<std::wstring> lower_paths = config_.lower_paths;
+        if (lower_paths.empty() && !config_.lower_path.empty())
+            lower_paths.push_back(config_.lower_path);
+
+        NTSTATUS result = OverlayFsCreateWithUpperBackend(
+            config_.upper_path,
+            config_.upper_backend_name,
+            lower_paths,
+            config_.mount_point,
+            L"",
+            &fs_,
+            read_only_);
+        if (!NT_SUCCESS(result)) {
+            error_ = "OverlayFsCreate failed: 0x" + ntstatus_hex(result);
             signal_ready(EIO);
+            restore_mount_point_dir();
+            return 1;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(view_mutex_);
+            view_source_ = OverlayFsViewSourceGet(fs_);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutation_mutex_);
+            OverlayFsSetMutationDispatcher(fs_, mutation_dispatcher_);
+        }
+
+        result = FspFileSystemStartDispatcher(fs_, 0);
+        if (!NT_SUCCESS(result)) {
+            error_ = "StartDispatcher failed: 0x" + ntstatus_hex(result);
+            detach_view_source();
+            OverlayFsDelete(fs_);
+            fs_ = nullptr;
+            signal_ready(EIO);
+            restore_mount_point_dir();
+            return 1;
+        }
+
+        running_ = true;
+        start_idle_trim_thread();
+        signal_ready(0);
+
+        if (!stop_requested_.load() && stop_event_) {
+            WaitForSingleObject(stop_event_, INFINITE);
+        }
+
+        stop_idle_trim_thread();
+        if (fs_) {
+            if (running_) {
+                FspFileSystemStopDispatcher(fs_);
+                running_ = false;
+            }
+            detach_view_source();
+            OverlayFsDelete(fs_);
+            fs_ = nullptr;
+        }
+
         // WinFsp 目录挂载点随卸载删除（FILE_DELETE_ON_CLOSE，见
         // winfsp_adapter.cpp prepare_directory_mount_point）→ 这里补建空目录，
         // 保证卸载后 <p> 仍是可用目录；强杀场景由产品层 ensure_mount_point_dir 兜底。
         restore_mount_point_dir();
-        if (!NT_SUCCESS(result)) {
-            error_ = "FspServiceRun failed: 0x" + ntstatus_hex(result);
-            return 1;
-        }
-        // 服务控制循环正常退出不代表 SvcStart 成功；CLI 必须传播启动失败。
-        if (ready_result_.load() != 0)
-            return 1;
         return 0;
     }
 
     void stop() override {
-        FSP_SERVICE *service = service_.load();
-        if (service) {
-            FspServiceStop(service);
-        } else if (fs_ && running_) {
-            FspFileSystemStopDispatcher(fs_);
-        }
+        stop_requested_ = true;
+        if (stop_event_)
+            SetEvent(stop_event_);
     }
 
     int wait_ready(uint32_t timeout_ms) override {
@@ -124,12 +194,9 @@ public:
     }
 
     void unmount() override {
-        // FspServiceRun 返回后 fs_ 已由 SvcStop 清理
+        stop();
         detach_view_source();
         close_mutation_dispatcher();
-        fs_ = nullptr;
-        service_ = nullptr;
-        running_ = false;
         mounted_ = false;
         restore_mount_point_dir();
     }
@@ -138,85 +205,21 @@ public:
 
     const std::string &last_error() const override { return error_; }
 
-    // 静态服务回调（FspServiceRun 需要 C 函数指针）
-    static NTSTATUS svc_start(FSP_SERVICE *service, ULONG argc, PWSTR *argv) {
-        (void)argc; (void)argv;
-        WinFspFrontend *self = g_instance;
-        if (!self) return STATUS_INTERNAL_ERROR;
-        self->service_ = service;
-
-        // Enable backup/restore privileges（与原版一致）
-        HANDLE token;
-        TOKEN_PRIVILEGES tp;
+private:
+    static void enable_backup_restore_privileges() {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token))
+            return;
+        TOKEN_PRIVILEGES tp{};
         tp.PrivilegeCount = 2;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         tp.Privileges[1].Attributes = SE_PRIVILEGE_ENABLED;
-        LookupPrivilegeValueW(nullptr, L"SeBackupPrivilege", &tp.Privileges[0].Luid);
-        LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &tp.Privileges[1].Luid);
-        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token);
-        AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr);
+        if (LookupPrivilegeValueW(nullptr, L"SeBackupPrivilege", &tp.Privileges[0].Luid) &&
+            LookupPrivilegeValueW(nullptr, L"SeRestorePrivilege", &tp.Privileges[1].Luid)) {
+            AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr);
+        }
         CloseHandle(token);
-
-        // 组装 lower 层列表（从底到顶）：显式 lower_paths 优先，
-        // 否则回退单 lower_path（向后兼容）
-        std::vector<std::wstring> lower_paths = self->config_.lower_paths;
-        if (lower_paths.empty() && !self->config_.lower_path.empty())
-            lower_paths.push_back(self->config_.lower_path);
-
-        NTSTATUS result = OverlayFsCreateWithUpperBackend(
-            self->config_.upper_path,
-            self->config_.upper_backend_name,
-            lower_paths,
-            self->config_.mount_point,
-            L"",
-            &self->fs_);
-        if (!NT_SUCCESS(result)) {
-            self->error_ = "OverlayFsCreate failed: 0x" + self->ntstatus_hex(result);
-            self->signal_ready(EIO);
-            return result;
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(self->view_mutex_);
-            self->view_source_ = OverlayFsViewSourceGet(self->fs_);
-        }
-        {
-            std::lock_guard<std::mutex> lock(self->mutation_mutex_);
-            OverlayFsSetMutationDispatcher(self->fs_, self->mutation_dispatcher_);
-        }
-
-        result = FspFileSystemStartDispatcher(self->fs_, 0);
-        if (!NT_SUCCESS(result)) {
-            self->error_ = "StartDispatcher failed: 0x" + self->ntstatus_hex(result);
-            self->detach_view_source();
-            OverlayFsDelete(self->fs_);
-            self->fs_ = nullptr;
-            self->signal_ready(EIO);
-            return result;
-        }
-        self->running_ = true;
-        self->signal_ready(0);
-        return STATUS_SUCCESS;
     }
-
-    static NTSTATUS svc_stop(FSP_SERVICE *service) {
-        (void)service;
-        WinFspFrontend *self = g_instance;
-        if (!self) return STATUS_INTERNAL_ERROR;
-        if (self->fs_) {
-            if (self->running_) {
-                FspFileSystemStopDispatcher(self->fs_);
-                self->running_ = false;
-            }
-            self->detach_view_source();
-            OverlayFsDelete(self->fs_);
-            self->fs_ = nullptr;
-        }
-        self->service_ = nullptr;
-        return STATUS_SUCCESS;
-    }
-
-private:
     // WinFsp 目录挂载点由 WinFsp 用 FILE_CREATE 自建、卸载时随句柄删除；
     // 卸载/失败后补建空目录，保证挂载点路径仍可用（强杀场景另由产品层兜底）。
     void restore_mount_point_dir() {
@@ -267,13 +270,64 @@ private:
         return buf;
     }
 
-    static WinFspFrontend *g_instance;
+    static uint64_t read_idle_ttl_sec() noexcept {
+        wchar_t buf[64]{};
+        const DWORD n = GetEnvironmentVariableW(
+            L"PLYFS_CACHE_IDLE_TTL_SEC", buf, static_cast<DWORD>(std::size(buf)));
+        if (n == 0 || n >= std::size(buf)) return 90;
+        uint64_t val = 0;
+        bool has_digit = false;
+        for (DWORD i = 0; i < n; ++i) {
+            const wchar_t ch = buf[i];
+            if (ch == L' ' || ch == L'\t') continue;
+            if (ch < L'0' || ch > L'9') return 90;
+            has_digit = true;
+            const uint64_t d = static_cast<uint64_t>(ch - L'0');
+            if (val > (UINT64_MAX - d) / 10ULL) return 90;
+            val = val * 10ULL + d;
+        }
+        if (!has_digit) return 90;
+        return val > 86400ULL ? 86400ULL : val;
+    }
+
+    void start_idle_trim_thread() {
+        stop_idle_trim_thread();
+        const uint64_t ttl = read_idle_ttl_sec();
+        if (ttl == 0 || !trim_stop_event_ || !fs_) return;
+        ResetEvent(trim_stop_event_);
+        trim_thread_ = std::thread([this, ttl]() {
+            const DWORD interval_ms = 30000;
+            for (;;) {
+                const DWORD wr = WaitForSingleObject(trim_stop_event_, interval_ms);
+                if (wr == WAIT_OBJECT_0) break;
+                if (wr == WAIT_TIMEOUT) {
+                    if (fs_ && running_) {
+                        OverlayFsTrimIdleCaches(fs_, ttl);
+                    }
+                    continue;
+                }
+                break;
+            }
+        });
+    }
+
+    void stop_idle_trim_thread() {
+        if (trim_stop_event_) {
+            SetEvent(trim_stop_event_);
+        }
+        if (trim_thread_.joinable()) {
+            trim_thread_.join();
+        }
+    }
 
     FrontendConfig config_;
     FSP_FILE_SYSTEM *fs_ = nullptr;
-    std::atomic<FSP_SERVICE *> service_{nullptr};
     HANDLE ready_event_ = nullptr;
+    HANDLE stop_event_ = nullptr;
+    HANDLE trim_stop_event_ = nullptr;
+    std::thread trim_thread_;
     std::atomic<int> ready_result_{EINPROGRESS};
+    std::atomic<bool> stop_requested_{false};
     std::mutex view_mutex_;
     std::shared_ptr<OverlayViewSource> view_source_;
     std::mutex mutation_mutex_;
@@ -281,10 +335,9 @@ private:
     bool mounted_ = false;
     bool mounted_once_ = false;
     bool running_ = false;
+    bool read_only_ = false;
     std::string error_;
 };
-
-WinFspFrontend *WinFspFrontend::g_instance = nullptr;
 
 // ------------------------------------------------------------------
 // 插件导出（winfsp-frontend.dll）

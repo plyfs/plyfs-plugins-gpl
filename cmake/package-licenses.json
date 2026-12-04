@@ -457,7 +457,16 @@
     "dll": "dwarfs.dll",
     "option": "UNIONFS_DWARFS_SECTION_READER_DLL",
     "modes": ["full"],
+    "category": "optional_gpl_reader",
+    "sign_required": true,
+    "resign_policy": "sign",
     "spdx": "GPL-3.0-or-later",
-    "notes": "Not bundled by default. When UNIONFS_DWARFS_SECTION_READER_DLL is supplied, install-fastfs-dwarfs-reader-runtime.cmake copies dwarfs.dll and its recursive PE dependency closure, and install-fastfs-licenses.cmake enumerates those extra DLLs in THIRD_PARTY_NOTICES.txt for formal release review (L-07)."
+    "upstream_source": "https://github.com/mhx/dwarfs (v0.15.6, commit a566e54d37c323d725fa16574f74218eccf7fa4d)",
+    "wrapper_source": "src/dwarfs/wrap_dwarfs.{h,cpp}, src/dwarfs/CMakeLists.txt, src/dwarfs/build_release_reader.ps1",
+    "installed_licenses": [
+      "licenses/plugins/dwarfs-NOTICE.txt",
+      "licenses/plugins/dwarfs-GPL-3.0.txt"
+    ],
+    "notes": "Full mode only (excluded in mit-only). Built from src/dwarfs/wrap_dwarfs.cpp against static MSVC x64 upstream libdwarfs (zero third-party runtime DLLs). When UNIONFS_DWARFS_SECTION_READER_DLL is supplied, install-fastfs-dwarfs-reader-runtime.cmake verifies x64 PE and section exports and installs bin/dwarfs.dll alongside licenses/plugins/dwarfs-GPL-3.0.txt and dwarfs-NOTICE.txt."
   }
 }

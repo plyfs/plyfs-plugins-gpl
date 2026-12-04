@@ -8,6 +8,7 @@
 #include "../../unionfs/overlayfs.h"
 #include "../../unionfs/overlay_view_source.h"
 #include "../../vfsbridge/view_mutation.h"
+#include "lower_meta_cache.h"
 #include <winfsp/winfsp.h>
 #include <memory>
 #include <vector>
@@ -39,6 +40,8 @@ struct OverlayFsContext {
     std::shared_ptr<ViewMutationDispatcher> mutation_dispatcher;
     std::wstring volume_prefix;   // Volume prefix (e.g., \foo\bar)
     bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
+    bool read_only = false;       // 只读零盘写入模式（内核 ReadOnlyVolume + 回调双重拒绝写操作）
+    LowerMetaLruCache lower_meta_cache; // PL01: 实例级有界 LRU，卸载即释放
 };
 
 /// 创建 OverlayFs 并返回 WinFsp 文件系统。
@@ -50,14 +53,15 @@ NTSTATUS OverlayFsCreate(
     const std::wstring &volume_prefix,
     FSP_FILE_SYSTEM **out_filesystem);
 
-/// FA14.01：支持指定 upper 后端名称（为空时默认 "ntfs"）的 OverlayFs 创建入口。
+/// FA14.01：支持指定 upper 后端名称（为空时默认 "ntfs"）与只读零写入模式的 OverlayFs 创建入口。
 NTSTATUS OverlayFsCreateWithUpperBackend(
     const std::wstring &upper_path,
     const std::string &upper_backend_name,
     const std::vector<std::wstring> &lower_paths,
     const std::wstring &mount_point,
     const std::wstring &volume_prefix,
-    FSP_FILE_SYSTEM **out_filesystem);
+    FSP_FILE_SYSTEM **out_filesystem,
+    bool read_only = false);
 
 /// 删除 OverlayFs 文件系统
 void OverlayFsDelete(FSP_FILE_SYSTEM *filesystem);
@@ -77,3 +81,6 @@ void OverlayFsNotifyChange(FSP_FILE_SYSTEM *filesystem,
 void OverlayFsSetMutationDispatcher(
     FSP_FILE_SYSTEM *filesystem,
     std::shared_ptr<ViewMutationDispatcher> dispatcher);
+
+/// PL01: 裁剪当前挂载实例的 lower 元数据缓存及各后端空闲缓存。
+void OverlayFsTrimIdleCaches(FSP_FILE_SYSTEM *filesystem, uint64_t idle_sec);

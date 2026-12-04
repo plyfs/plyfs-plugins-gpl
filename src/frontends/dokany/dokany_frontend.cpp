@@ -16,6 +16,7 @@
  * 构建：链接 vfsbridge.dll + dokan2.lib（LGPL v3）
  */
 
+#include "../../contracts/fastfs_runtime_contract.h"
 #include "../../vfsbridge/vfsbridge.h"
 #include "../../vfsbridge/view_mutation.h"
 #include "../../runtime/mount_plan/format_probe.h"
@@ -27,21 +28,275 @@
 #include <string>
 #include <memory>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <cerrno>
+#include <list>
 #include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+
+#ifndef STATUS_MEDIA_WRITE_PROTECTED
+#define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2L)
+#endif
+
+namespace {
+
+/// 只读挂载专用空 upper 后端：零磁盘 IO，所有查询返回 ENOENT，所有写操作返回 EROFS。
+class NullReadOnlyUpperBackend final : public Backend {
+public:
+    int stat(const std::wstring &, FileStat *) override { return ENOENT; }
+    int open(const std::wstring &, FileHandle *, bool) override { return ENOENT; }
+    int create(const std::wstring &, uint32_t, FileHandle *) override { return EROFS; }
+    int read(FileHandle, void *, size_t, uint64_t, size_t *) override { return EBADF; }
+    int write(FileHandle, const void *, size_t, uint64_t, size_t *) override { return EROFS; }
+    int close(FileHandle) override { return 0; }
+    int readdir(const std::wstring &, std::vector<DirEntry> *) override { return ENOENT; }
+    int mkdir(const std::wstring &) override { return EROFS; }
+    int unlink(const std::wstring &) override { return EROFS; }
+    int rmdir(const std::wstring &) override { return EROFS; }
+    int rename(const std::wstring &, const std::wstring &) override { return EROFS; }
+    bool is_readonly() const override { return true; }
+    std::wstring base_path() const override { return L""; }
+    int create_sparse(const std::wstring &, uint64_t, uint32_t, FileHandle *) override { return EROFS; }
+    int query_block(const std::wstring &, uint64_t, bool *written) override {
+        if (written) *written = false;
+        return ENOENT;
+    }
+    int mark_block(const std::wstring &, uint64_t) override { return EROFS; }
+    int snapshot(const std::wstring &, const std::wstring &) override { return EROFS; }
+    int rollback(const std::wstring &, const std::wstring &) override { return EROFS; }
+};
+
+bool path_equal_ci(const std::wstring &a, const std::wstring &b) {
+    auto norm = [](std::wstring s) {
+        while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/'))
+            s.pop_back();
+        for (auto &c : s) {
+            if (c == L'/') c = L'\\';
+            else c = static_cast<wchar_t>(towlower(c));
+        }
+        return s;
+    };
+    return !a.empty() && !b.empty() && norm(a) == norm(b);
+}
+
+bool starts_with_ci(const std::wstring &s, const wchar_t *prefix) {
+    const size_t n = wcslen(prefix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (towlower(s[i]) != towlower(prefix[i]))
+            return false;
+    }
+    return true;
+}
+
+/// 校验句柄指向的是 Dokan 卷挂载点（IO_REPARSE_TAG_MOUNT_POINT 且指向卷设备），
+/// 严格排除指向普通盘符目录的用户 junction（如 \??\C:\...）。
+bool is_dokan_volume_mount_point_handle(HANDLE h) {
+    std::vector<BYTE> buf(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    DWORD bytes = 0;
+    if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0,
+                         buf.data(), static_cast<DWORD>(buf.size()), &bytes, nullptr)) {
+        return false;
+    }
+    if (bytes < 16)
+        return false;
+    const DWORD tag = *reinterpret_cast<const DWORD *>(buf.data());
+    if (tag != IO_REPARSE_TAG_MOUNT_POINT)
+        return false;
+    const USHORT sub_offset = *reinterpret_cast<const USHORT *>(buf.data() + 8);
+    const USHORT sub_len = *reinterpret_cast<const USHORT *>(buf.data() + 10);
+    const size_t path_buf_base = 16;
+    if (sub_len == 0 || (sub_len % sizeof(wchar_t)) != 0 ||
+        path_buf_base + sub_offset + sub_len > bytes) {
+        return false;
+    }
+    std::wstring target(
+        reinterpret_cast<const wchar_t *>(buf.data() + path_buf_base + sub_offset),
+        sub_len / sizeof(wchar_t));
+    return starts_with_ci(target, L"\\??\\Volume{") ||
+           starts_with_ci(target, L"\\Device\\Volume{") ||
+           starts_with_ci(target, L"\\??\\Dokan");
+}
+
+} // namespace
+
+// ------------------------------------------------------------------
+// 进程级 DokanInit/DokanShutdown 引用计数守卫（支持单进程多实例并发挂载）
+// ------------------------------------------------------------------
+class DokanLibraryGuard {
+public:
+    DokanLibraryGuard() {
+        std::lock_guard<std::mutex> lk(mutex());
+        if (ref_count() == 0)
+            DokanInit();
+        ++ref_count();
+    }
+    ~DokanLibraryGuard() {
+        std::lock_guard<std::mutex> lk(mutex());
+        if (ref_count() > 0 && --ref_count() == 0)
+            DokanShutdown();
+    }
+    DokanLibraryGuard(const DokanLibraryGuard &) = delete;
+    DokanLibraryGuard &operator=(const DokanLibraryGuard &) = delete;
+
+private:
+    static std::mutex &mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static int &ref_count() {
+        static int c = 0;
+        return c;
+    }
+};
+
+// ------------------------------------------------------------------
+// 实例级有界 LRU 元数据缓存（仅缓存不可变 Lower 层；只读模式兼缓存负查找）
+// ------------------------------------------------------------------
+struct DokanCachedMeta {
+    Layer layer = Layer::NotFound;
+    int lower_index = -1;
+    FileStat stat{};
+    std::wstring canonical_name;
+};
+
+class DokanMetaCache {
+public:
+    static constexpr size_t kDefaultCapacity = 65536;
+
+    explicit DokanMetaCache(size_t capacity = kDefaultCapacity)
+        : capacity_(capacity) {}
+
+    static std::wstring normalize_key(const std::wstring &rel) {
+        std::wstring k;
+        k.reserve(rel.size());
+        size_t start = 0;
+        while (start < rel.size() && (rel[start] == L'\\' || rel[start] == L'/'))
+            ++start;
+        for (size_t i = start; i < rel.size(); ++i) {
+            wchar_t c = rel[i];
+            if (c == L'/') c = L'\\';
+            else c = static_cast<wchar_t>(towlower(c));
+            k.push_back(c);
+        }
+        while (!k.empty() && k.back() == L'\\')
+            k.pop_back();
+        return k;
+    }
+
+    bool get(const std::wstring &rel, DokanCachedMeta *out) {
+        if (!out || capacity_ == 0) return false;
+        const std::wstring key = normalize_key(rel);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(key);
+        if (it == map_.end()) return false;
+        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+        *out = it->second.meta;
+        return true;
+    }
+
+    void put(const std::wstring &rel, const DokanCachedMeta &meta) {
+        if (capacity_ == 0) return;
+        const std::wstring key = normalize_key(rel);
+        std::lock_guard<std::mutex> lk(mu_);
+        put_locked(key, meta);
+    }
+
+    void put_dir_entries(const std::wstring &parent_rel,
+                         const std::vector<DirEntry> &entries,
+                         int lower_index) {
+        if (capacity_ == 0 || entries.empty()) return;
+        const std::wstring parent_key = normalize_key(parent_rel);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto &e : entries) {
+            if (e.name.empty() || e.name == L"." || e.name == L"..")
+                continue;
+            std::wstring key;
+            key.reserve(parent_key.size() + 1 + e.name.size());
+            if (!parent_key.empty()) {
+                key.append(parent_key);
+                key.push_back(L'\\');
+            }
+            for (wchar_t c : e.name) {
+                key.push_back(static_cast<wchar_t>(towlower(c)));
+            }
+            DokanCachedMeta m;
+            m.layer = Layer::Lower;
+            m.lower_index = lower_index;
+            m.stat.file_size = e.file_size;
+            m.stat.alloc_size = (e.file_size + 4095ULL) & ~4095ULL;
+            m.stat.creation_time = e.creation_time;
+            m.stat.last_access_time = e.last_access_time;
+            m.stat.last_write_time = e.last_write_time;
+            m.stat.attributes = e.attributes;
+            m.stat.is_directory = (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            m.canonical_name = e.name;
+            put_locked(key, m);
+        }
+    }
+
+    void invalidate(const std::wstring &rel) {
+        const std::wstring key = normalize_key(rel);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(key);
+        if (it == map_.end()) return;
+        lru_.erase(it->second.lru_it);
+        map_.erase(it);
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        map_.clear();
+        lru_.clear();
+    }
+
+private:
+    struct Entry {
+        DokanCachedMeta meta;
+        std::list<std::wstring>::iterator lru_it;
+    };
+
+    void put_locked(const std::wstring &key, const DokanCachedMeta &meta) {
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            it->second.meta = meta;
+            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+            return;
+        }
+        lru_.push_front(key);
+        map_.emplace(key, Entry{meta, lru_.begin()});
+        while (map_.size() > capacity_ && !lru_.empty()) {
+            const std::wstring victim = lru_.back();
+            lru_.pop_back();
+            map_.erase(victim);
+        }
+    }
+
+    std::mutex mu_;
+    std::unordered_map<std::wstring, Entry> map_;
+    std::list<std::wstring> lru_;
+    size_t capacity_ = kDefaultCapacity;
+};
 
 // ------------------------------------------------------------------
 // 文件上下文（存于 DOKAN_FILE_INFO.Context）
 // ------------------------------------------------------------------
 struct DokanFileCtx {
-    FileHandle fh = nullptr;      // backend 文件句柄（目录为 nullptr）
+    FileHandle fh = nullptr;      // backend 文件句柄（目录或纯属性打开为 nullptr）
+    Backend *bk = nullptr;        // 缓存的后端指针，消除读热路径二次查表
     Layer layer = Layer::NotFound;
     int lower_index = -1;         // 来源 lower 下标（SL-9：多 lower 精确回读）
     bool is_dir = false;
     std::wstring rel_path;
+    FileStat cached_stat{};       // Lower 不可变元数据缓存（cb_get_info 零锁快路径）
+    bool has_cached_stat = false;
     bool modified = false;
     bool deleted = false;
 };
@@ -54,7 +309,6 @@ public:
     DokanFrontend(const FrontendConfig &config) : config_(config) {
         ready_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         mutation_dispatcher_ = std::make_shared<ViewMutationDispatcher>();
-        g_self = this;
     }
 
     ~DokanFrontend() override {
@@ -65,35 +319,70 @@ public:
         }
     }
 
-int mount() override {
+    int mount() override {
         if (mounted_) return 0;
         ResetEvent(ready_event_);
         ready_result_ = EINPROGRESS;
+        stop_requested_ = false;
 
         // 组装 lower 层（从底到顶）
         std::vector<std::wstring> lower_paths = config_.lower_paths;
         if (lower_paths.empty() && !config_.lower_path.empty())
             lower_paths.push_back(config_.lower_path);
 
-        // 创建 backends（通过注册表：支持自定义可写 upper 后端与插件 lower）
-        const std::string upper_name =
-            config_.upper_backend_name.empty() ? std::string("ntfs") : config_.upper_backend_name;
-        BackendDescriptor upper_desc;
-        if (!vfsbridge_find_backend_desc(upper_name, &upper_desc) ||
-            !upper_desc.creator) {
-            error_ = "upper backend plugin not loaded: " + upper_name;
-            return 1;
+        // 只读判定：显式 READ_ONLY 标志，或未提供 upper_path（非单层可写模式）。
+        const bool flag_readonly =
+            (config_.mount_flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0;
+        const bool no_upper =
+            config_.upper_path.empty() && !config_.single_layer_writable;
+        read_only_ = flag_readonly || no_upper;
+
+        // 创建 upper 后端：只读挂载使用零 IO 的 NullReadOnlyUpperBackend，
+        // 避免在宿主 NTFS 上创建任何上层目录或触发多余元数据查询。
+        std::unique_ptr<Backend> upper;
+        if (read_only_) {
+            upper = std::make_unique<NullReadOnlyUpperBackend>();
+        } else {
+            if (path_equal_ci(config_.upper_path, config_.mount_point)) {
+                error_ = "upper_path cannot equal mount_point for writable Dokan mount";
+                return 1;
+            }
+            const std::string upper_name =
+                config_.upper_backend_name.empty() ? std::string("ntfs") : config_.upper_backend_name;
+            BackendDescriptor upper_desc;
+            if (!vfsbridge_find_backend_desc(upper_name, &upper_desc) ||
+                !upper_desc.creator) {
+                error_ = "upper backend plugin not loaded: " + upper_name;
+                return 1;
+            }
+            if ((upper_desc.capabilities & BACKEND_CAP_WRITABLE) == 0) {
+                error_ = "upper backend is read-only: " + upper_name;
+                return 1;
+            }
+            upper = vfsbridge_create_backend_by_name(upper_name, config_.upper_path);
+            if (!upper) {
+                error_ = "create upper backend failed (" + upper_name +
+                         ", err=" + std::to_string(GetLastError()) + ")";
+                return 1;
+            }
         }
-        if ((upper_desc.capabilities & BACKEND_CAP_WRITABLE) == 0) {
-            error_ = "upper backend is read-only: " + upper_name;
-            return 1;
+        BackendCacheHints cache_hints;
+        cache_hints.prefer_zero_data_cache = false;
+        cache_hints.has_data_cache_mb = true;
+        cache_hints.data_cache_mb = 256;
+        cache_hints.has_idle_ttl_sec = true;
+        cache_hints.idle_ttl_sec = 180;
+        if (wchar_t buf[64]{}; GetEnvironmentVariableW(
+                L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", buf, 64) > 0) {
+            unsigned long long v = wcstoull(buf, nullptr, 10);
+            cache_hints.data_cache_mb = static_cast<size_t>(v > 2048ULL ? 2048ULL : v);
         }
-        auto upper = vfsbridge_create_backend_by_name(upper_name, config_.upper_path);
-        if (!upper) {
-            error_ = "create upper backend failed (" + upper_name +
-                     ", err=" + std::to_string(GetLastError()) + ")";
-            return 1;
+        if (wchar_t buf[64]{}; GetEnvironmentVariableW(
+                L"PLYFS_CACHE_IDLE_TTL_SEC", buf, 64) > 0) {
+            unsigned long long v = wcstoull(buf, nullptr, 10);
+            cache_hints.idle_ttl_sec = v > 86400ULL ? 86400ULL : v;
         }
+        idle_ttl_sec_ = cache_hints.idle_ttl_sec;
         std::vector<std::unique_ptr<Backend>> lowers;
         for (const auto &lp : lower_paths) {
             BackendPlan plan;
@@ -121,6 +410,7 @@ int mount() override {
                 error_ = "open lower failed: " + to_utf8(lp) + " (err=" + std::to_string(GetLastError()) + ")";
                 return 1;
             }
+            bk->configure_cache(cache_hints);
             lowers.push_back(std::move(bk));
         }
 
@@ -138,17 +428,34 @@ int mount() override {
         return 0;
     }
 
-int run() override {
+    int run() override {
         if (!mounted_) return 1;
 
-        // Dokan 挂载点要求 "X:\" 或目录路径（尾部反斜杠）
+        // Dokan 挂载点要求 "X:\" 或目录路径；若目录尚不存在则自动创建（对齐 ProjFS 与
+        // Worker 无预存 identity 时的契约）。
         std::wstring mp = config_.mount_point;
-        if (mp.size() == 2 && mp[1] == L':' && mp.back() != L'\\')
+        const bool is_drive_letter =
+            (mp.size() == 2 && mp[1] == L':') ||
+            (mp.size() == 3 && mp[1] == L':' && (mp[2] == L'\\' || mp[2] == L'/'));
+        if (mp.size() == 2 && mp[1] == L':')
             mp.push_back(L'\\');
+        active_mount_point_ = mp;
+
+        // 若上次进程异常退出在挂载点留下了悬空 Dokan 卷联接，先安全自愈再挂载
+        cleanup_dangling_mount_point(mp);
+        if (!is_drive_letter &&
+            GetFileAttributesW(mp.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            CreateDirectoryW(mp.c_str(), nullptr);
+        }
 
         DOKAN_OPTIONS opt = {};
         opt.Version = DOKAN_VERSION;
-        opt.Options = DOKAN_OPTION_REMOVABLE;
+        // 使用官方推荐的 MOUNT_MANAGER（替代易引发异常卸载的 REMOVABLE），
+        // 只读模式叠加 WRITE_PROTECT 由内核与回调双重拦截写入。
+        opt.Options = DOKAN_OPTION_MOUNT_MANAGER;
+        if (read_only_)
+            opt.Options |= DOKAN_OPTION_WRITE_PROTECT;
+        opt.GlobalContext = reinterpret_cast<ULONG64>(this);
         opt.MountPoint = const_cast<wchar_t *>(mp.c_str());
         opt.Timeout = 15000;
         opt.AllocationUnitSize = 4096;
@@ -163,6 +470,7 @@ int run() override {
         ops.FlushFileBuffers    = cb_flush;
         ops.GetFileInformation  = cb_get_info;
         ops.FindFiles           = cb_find_files;
+        ops.FindFilesWithPattern = cb_find_files_with_pattern;
         ops.DeleteFile          = cb_delete_file;
         ops.DeleteDirectory     = cb_delete_dir;
         ops.MoveFile            = cb_move;
@@ -174,13 +482,22 @@ int run() override {
         ops.Mounted             = cb_mounted;
         ops.Unmounted           = cb_unmounted;
 
-DokanInit();
-        int rc = DokanMain(&opt, &ops);
-        DokanShutdown();
+        start_idle_trim_thread();
+        int rc = DOKAN_ERROR;
+        {
+            DokanLibraryGuard dokan_guard;
+            rc = DokanMain(&opt, &ops);
+        }
+        stop_idle_trim_thread();
+        if (rc != DOKAN_SUCCESS) {
+            error_ = "DokanMain failed (rc=" + std::to_string(rc) +
+                     ", win32=" + std::to_string(GetLastError()) + ")";
+            fprintf(stderr, "[Dokan] %s\n", error_.c_str());
+            fflush(stderr);
+        }
 
-        // Dokany 卸载后常把挂载点留下成悬空联接（reparse point → 已消失的 DokanVolume）：
-        // 目录"存在但不可访问"（ERROR_NO_SUCH_DEVICE），后续 restore / 重挂 / 目录清理
-        // 全部失败。这里只清理联接本体，并把挂载点还原成普通空目录。
+        // Dokany 卸载后若挂载点残留悬空卷联接（ERROR_NO_SUCH_DEVICE），
+        // 只清理 Dokan 卷联接本体并还原成普通空目录。
         cleanup_mount_point(mp);
 
         if (ready_result_ == EINPROGRESS)
@@ -189,8 +506,12 @@ DokanInit();
     }
 
     void stop() override {
-        if (mounted_ && !config_.mount_point.empty())
-            DokanRemoveMountPoint(config_.mount_point.c_str());
+        stop_requested_ = true;
+        const std::wstring &mp = !active_mount_point_.empty()
+            ? active_mount_point_
+            : config_.mount_point;
+        if (!mp.empty())
+            DokanRemoveMountPoint(mp.c_str());
     }
 
     int wait_ready(uint32_t timeout_ms) override {
@@ -214,8 +535,11 @@ DokanInit();
 
     void unmount() override {
         stop();
+        stop_idle_trim_thread();
+        append_worker_stats_log("unmount");
         detach_view_source();
         close_mutation_dispatcher();
+        meta_cache_.clear();
         ovl_.reset();
         mounted_ = false;
     }
@@ -228,7 +552,10 @@ private:
     // ------------------------------------------------------------------
     // 工具
     // ------------------------------------------------------------------
-    static DokanFrontend *g_self;
+    static DokanFrontend *self_from(PDOKAN_FILE_INFO fi) {
+        if (!fi || !fi->DokanOptions) return nullptr;
+        return reinterpret_cast<DokanFrontend *>(fi->DokanOptions->GlobalContext);
+    }
 
     void notify_change(ViewChangeKind kind, const std::wstring &path) {
         std::lock_guard<std::mutex> lock(view_mutex_);
@@ -256,12 +583,11 @@ private:
         disp->publish(ev);
     }
 
-    /// 清理 Dokany 卸载后残留的挂载点联接（悬空 junction）。
+    /// 清理 Dokany 卸载后残留的挂载点联接（悬空卷联接）。
     ///
-    /// Dokany 把目录挂载点实现成 reparse point；卸载后联接本体不会自动删除，
-    /// 目标卷消失 → 目录"存在但不可访问"（ERROR_NO_SUCH_DEVICE）。只处理
-    /// IO_REPARSE_TAG_MOUNT_POINT（挂载点联接），其它 reparse（ProjFS 占位符、
-    /// 用户 symlink/junction）一律不动；盘符挂载（X:\）跳过。
+    /// Dokany 把目录挂载点实现成指向卷设备的 reparse point；卸载后若联接本体残留，
+    /// 目标卷消失 → 目录"存在但不可访问"（ERROR_NO_SUCH_DEVICE）。只处理指向卷设备的
+    /// IO_REPARSE_TAG_MOUNT_POINT，用户 symlink/junction 一律不动；盘符挂载跳过。
     static void cleanup_mount_point(const std::wstring &mp) {
         if (mp.empty()) return;
         // 盘符挂载点（"M:" / "M:\"）不是目录联接，不能删
@@ -275,20 +601,35 @@ private:
                                nullptr);
         if (h == INVALID_HANDLE_VALUE) return;
 
-        std::vector<BYTE> buf(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
-        DWORD bytes = 0;
-        BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0,
-                                  buf.data(), (DWORD)buf.size(), &bytes, nullptr);
+        const bool is_dokan_mp = is_dokan_volume_mount_point_handle(h);
         CloseHandle(h);
-
-        DWORD tag = 0;
-        if (ok && bytes >= sizeof(DWORD))
-            tag = *reinterpret_cast<const DWORD *>(buf.data());
-        if (tag != IO_REPARSE_TAG_MOUNT_POINT) return;
+        if (!is_dokan_mp) return;
 
         // RemoveDirectoryW 删的是联接本体（不触碰目标）；随后补回普通空目录
         if (RemoveDirectoryW(mp.c_str()))
             CreateDirectoryW(mp.c_str(), nullptr);
+    }
+
+    /// 挂载前检测：仅当目录已经是"目标卷消失的悬空 Dokan 卷联接"时才清理还原，
+    /// 绝不触碰仍在活跃服务中的挂载点或普通用户目录。
+    static void cleanup_dangling_mount_point(const std::wstring &mp) {
+        if (mp.empty()) return;
+        if ((mp.size() == 2 || mp.size() == 3) && mp[1] == L':') return;
+
+        HANDLE normal = CreateFileW(mp.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                                    nullptr);
+        if (normal != INVALID_HANDLE_VALUE) {
+            CloseHandle(normal);
+            return;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_NO_SUCH_DEVICE && err != ERROR_FILE_NOT_FOUND &&
+            err != ERROR_PATH_NOT_FOUND) {
+            return;
+        }
+        cleanup_mount_point(mp);
     }
 
     static std::string to_utf8(const std::wstring &ws) {
@@ -342,6 +683,51 @@ private:
         return (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
     }
 
+    static bool want_data_read(ACCESS_MASK desired_access) {
+        return (desired_access & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL |
+                                  MAXIMUM_ALLOWED | FILE_EXECUTE)) != 0;
+    }
+
+    static bool has_dos_wildcards(LPCWSTR pat) {
+        if (!pat) return true;
+        for (const wchar_t *p = pat; *p != L'\0'; ++p) {
+            if (*p == L'*' || *p == L'?' || *p == L'<' || *p == L'>' || *p == L'"')
+                return true;
+        }
+        return false;
+    }
+
+    LookupResult cached_lookup(const std::wstring &rel, int *out_lower_index,
+                               std::wstring *out_canonical_name = nullptr) {
+        DokanCachedMeta cm;
+        if (meta_cache_.get(rel, &cm)) {
+            if (out_lower_index) *out_lower_index = cm.lower_index;
+            if (out_canonical_name) *out_canonical_name = cm.canonical_name;
+            LookupResult r;
+            r.layer = cm.layer;
+            r.stat = cm.stat;
+            return r;
+        }
+        LookupResult r = ovl_->lookup(rel);
+        int li = -1;
+        if (r.layer == Layer::Lower) {
+            li = (ovl_->lowers().size() == 1) ? 0 : ovl_->visible_lower_index(rel);
+            DokanCachedMeta m;
+            m.layer = Layer::Lower;
+            m.lower_index = li;
+            m.stat = r.stat;
+            meta_cache_.put(rel, m);
+        } else if (read_only_ && r.layer == Layer::NotFound) {
+            DokanCachedMeta m;
+            m.layer = Layer::NotFound;
+            m.lower_index = -1;
+            meta_cache_.put(rel, m);
+        }
+        if (out_lower_index) *out_lower_index = li;
+        if (out_canonical_name) out_canonical_name->clear();
+        return r;
+    }
+
     // ------------------------------------------------------------------
     // 回调
     // ------------------------------------------------------------------
@@ -349,7 +735,7 @@ private:
                               ACCESS_MASK DesiredAccess, ULONG FileAttributes,
                               ULONG, ULONG CreateDisposition, ULONG CreateOptions,
                               PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
         std::wstring rel = rel_path(FileName);
 
@@ -358,45 +744,58 @@ private:
                           CreateDisposition == FILE_OVERWRITE ||
                           CreateDisposition == FILE_SUPERSEDE);
 
-        auto *ctx = new DokanFileCtx();
-        ctx->is_dir = is_dir_request;
-        ctx->rel_path = rel;
-        bool changed = false;
-
-        LookupResult r = self->ovl_->lookup(rel);
+        int cached_li = -1;
+        LookupResult r = self->cached_lookup(rel, &cached_li);
         bool exists = (r.layer == Layer::Upper || r.layer == Layer::Lower);
 
         if (exists && (CreateDisposition == FILE_CREATE)) {
             // 已存在 + 要求新建 → 冲突
-            delete ctx;
             return STATUS_OBJECT_NAME_COLLISION;
         }
         if (!exists && (CreateDisposition == FILE_OPEN)) {
-            delete ctx;
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
+
+        if (self->read_only_) {
+            const bool delete_req = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0 ||
+                                    (DesiredAccess & DELETE) != 0;
+            if (!exists || overwrite || want_write(DesiredAccess) || delete_req) {
+                return STATUS_MEDIA_WRITE_PROTECTED;
+            }
+        }
+
+        auto *ctx = new DokanFileCtx();
+        ctx->is_dir = is_dir_request;
+        ctx->rel_path = std::move(rel);
+        bool changed = false;
 
         // 目录：仅验证存在（mkdir 场景走 ovl_->mkdir）
         if (is_dir_request || (exists && r.stat.is_directory)) {
             if (!exists) {
-                int rc = self->ovl_->mkdir(rel);
+                int rc = self->ovl_->mkdir(ctx->rel_path);
                 if (rc != 0) {
                     delete ctx;
                     return rc == EEXIST ? STATUS_OBJECT_NAME_COLLISION : STATUS_ACCESS_DENIED;
                 }
+                self->meta_cache_.clear();
                 ctx->layer = Layer::Upper;
                 changed = true;
             } else {
                 ctx->layer = r.layer;
-                if (r.layer == Layer::Lower)
-                    ctx->lower_index = self->ovl_->visible_lower_index(rel);
+                if (r.layer == Layer::Lower) {
+                    ctx->lower_index = cached_li >= 0
+                        ? cached_li
+                        : self->ovl_->visible_lower_index(ctx->rel_path);
+                    ctx->cached_stat = r.stat;
+                    ctx->has_cached_stat = true;
+                }
             }
             ctx->is_dir = true;
             fi->IsDirectory = TRUE;
             fi->Context = (ULONG64)ctx;
             if (changed) {
-                self->notify_change(ViewChangeKind::Subtree, rel);
-                self->notify_mutation(ViewMutationKind::Changed, ViewMutationScope::Subtree, rel);
+                self->notify_change(ViewChangeKind::Subtree, ctx->rel_path);
+                self->notify_mutation(ViewMutationKind::Changed, ViewMutationScope::Subtree, ctx->rel_path);
             }
             return STATUS_SUCCESS;
         }
@@ -408,57 +807,92 @@ private:
             return fallback;
         };
         FileHandle fh = nullptr;
+        Backend *bk = nullptr;
         Layer layer = Layer::NotFound;
         int lower_index = -1;
-        int rc;
+        int rc = 0;
         bool content_mutated = false;
         if (exists) {
             bool for_write = want_write(DesiredAccess) || overwrite;
             changed = for_write;
-            rc = self->ovl_->open_ex(rel, for_write, &fh, &layer, &lower_index);
-            if (rc != 0) { delete ctx; return map_overlay_err(rc, STATUS_ACCESS_DENIED); }
-            if (overwrite && layer == Layer::Upper) {
-                // 截断（overwrite 语义）
-                HANDLE h = (HANDLE)fh;
-                SetFilePointer(h, 0, nullptr, FILE_BEGIN);
-                SetEndOfFile(h);
-                content_mutated = true;
+            if (!for_write && !overwrite && r.layer == Layer::Lower && cached_li >= 0) {
+                layer = Layer::Lower;
+                lower_index = cached_li;
+                ctx->cached_stat = r.stat;
+                ctx->has_cached_stat = true;
+                if (want_data_read(DesiredAccess)) {
+                    // 不可变 Lower 直连打开：跳过 open_ex 内二次 lookup + find_lower
+                    bk = self->ovl_->backend_of(Layer::Lower, lower_index);
+                    if (!bk) {
+                        delete ctx;
+                        return STATUS_INVALID_DEVICE_REQUEST;
+                    }
+                    rc = bk->open(ctx->rel_path, &fh, false);
+                    if (rc != 0) {
+                        delete ctx;
+                        return map_overlay_err(rc, STATUS_ACCESS_DENIED);
+                    }
+                }
+                // 纯属性/stat 打开（!want_data_read）延迟到 cb_read 按需打开后端句柄
+            } else {
+                rc = self->ovl_->open_ex(ctx->rel_path, for_write, &fh, &layer, &lower_index);
+                if (rc != 0) { delete ctx; return map_overlay_err(rc, STATUS_ACCESS_DENIED); }
+                bk = self->ovl_->backend_of(layer, lower_index);
+                if (layer == Layer::Lower && !for_write && !overwrite) {
+                    ctx->cached_stat = r.stat;
+                    ctx->has_cached_stat = true;
+                }
+                if (for_write)
+                    self->meta_cache_.invalidate(ctx->rel_path);
+                if (overwrite && layer == Layer::Upper) {
+                    // 截断（overwrite 语义）
+                    HANDLE h = (HANDLE)fh;
+                    SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+                    SetEndOfFile(h);
+                    content_mutated = true;
+                }
             }
         } else {
             uint32_t attrs = FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL;
-            rc = self->ovl_->create(rel, attrs, &fh);
+            rc = self->ovl_->create(ctx->rel_path, attrs, &fh);
             if (rc != 0) { delete ctx; return map_overlay_err(rc, STATUS_ACCESS_DENIED); }
             layer = Layer::Upper;
+            bk = self->ovl_->upper_backend();
+            self->meta_cache_.invalidate(ctx->rel_path);
             changed = true;
             content_mutated = true;
         }
         ctx->fh = fh;
+        ctx->bk = bk;
         ctx->layer = layer;
         ctx->lower_index = lower_index;
         ctx->modified = content_mutated;
         fi->Context = (ULONG64)ctx;
         if (changed)
-            self->notify_change(ViewChangeKind::Path, rel);
+            self->notify_change(ViewChangeKind::Path, ctx->rel_path);
         return STATUS_SUCCESS;
     }
 
     static void cb_cleanup(LPCWSTR FileName, PDOKAN_FILE_INFO fi) {
         auto *ctx = (DokanFileCtx *)fi->Context;
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         // 删除语义：Dokany 在 Cleanup 时处理 DeletePending
         // （DeleteFile/DeleteDirectory 仅标记意图，真正删除在此完成）
         if (fi->DeletePending) {
-            if (self && self->ovl_) {
+            if (self && self->ovl_ && !self->read_only_) {
                 if (ctx && ctx->fh) {
                     self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
                     ctx->fh = nullptr;
+                    ctx->bk = nullptr;
                 }
                 std::wstring rel = rel_path(FileName);
                 self->ovl_->delete_path(rel);
+                const bool is_dir = (ctx && ctx->is_dir) || fi->IsDirectory;
+                if (is_dir) self->meta_cache_.clear();
+                else self->meta_cache_.invalidate(rel);
                 self->notify_change(ViewChangeKind::Subtree, rel);
                 if (!ctx || !ctx->deleted) {
                     if (ctx) ctx->deleted = true;
-                    const bool is_dir = (ctx && ctx->is_dir) || fi->IsDirectory;
                     self->notify_mutation(ViewMutationKind::Deleted,
                                           is_dir ? ViewMutationScope::Subtree : ViewMutationScope::Path,
                                           rel);
@@ -473,16 +907,24 @@ private:
                                       rel);
             }
         }
+        // 仅对可写上层、目录或已标记删除的句柄在 cb_cleanup 立即关闭；
+        // 不可变 Lower 只读文件句柄保留至 cb_close，避免 CloseHandle 后 PagingIo 反复重开/stat。
         if (ctx && ctx->fh && self && self->ovl_) {
-            self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
-            ctx->fh = nullptr;
+            const bool keep_readonly_lower =
+                (ctx->layer == Layer::Lower) && !ctx->is_dir &&
+                !ctx->deleted && !fi->DeletePending;
+            if (!keep_readonly_lower) {
+                self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
+                ctx->fh = nullptr;
+                ctx->bk = nullptr;
+            }
         }
     }
 
     static void cb_close(LPCWSTR, PDOKAN_FILE_INFO fi) {
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!ctx) return;
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         if (self && self->ovl_ && ctx->fh)
             self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
         if (self && ctx->modified && !ctx->deleted && !ctx->rel_path.empty()) {
@@ -498,22 +940,49 @@ private:
     static NTSTATUS cb_read(LPCWSTR FileName, LPVOID Buffer, DWORD BufferLength,
                             LPDWORD pReadBytes, LONGLONG Offset,
                             PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
         auto *ctx = (DokanFileCtx *)fi->Context;
-        if (!self || !self->ovl_ || !ctx)
+        if (!ctx)
             return STATUS_INVALID_DEVICE_REQUEST;
-        std::wstring rel = ctx->rel_path.empty() ? rel_path(FileName) : ctx->rel_path;
-        self->notify_change(ViewChangeKind::Path, rel);
+        // 热路径：零字符串拷贝、零查表直接调用后端 read
+        if (ctx->fh && ctx->bk) {
+            DokanFrontend *self = self_from(fi);
+            if (self) {
+                self->touch_io();
+            }
+            size_t rd = 0;
+            int rc = ctx->bk->read(ctx->fh, Buffer, BufferLength, (uint64_t)Offset, &rd);
+            if (rc != 0) return STATUS_UNSUCCESSFUL;
+            if (self) {
+                self->cb_read_calls_.fetch_add(1, std::memory_order_relaxed);
+                self->cb_read_bytes_.fetch_add(rd, std::memory_order_relaxed);
+            }
+            *pReadBytes = (DWORD)rd;
+            return STATUS_SUCCESS;
+        }
+        DokanFrontend *self = self_from(fi);
+        if (!self || !self->ovl_)
+            return STATUS_INVALID_DEVICE_REQUEST;
+        self->touch_io();
+        const std::wstring &rel = !ctx->rel_path.empty() ? ctx->rel_path : rel_path(FileName);
         FileHandle fh = ctx->fh;
         Layer layer = ctx->layer;
         int lower_index = ctx->lower_index;
         bool temp_open = false;
+        Backend *bk = ctx->bk;
         if (!fh) {
-            if (self->ovl_->open_ex(rel, false, &fh, &layer, &lower_index) != 0)
-                return STATUS_OBJECT_NAME_NOT_FOUND;
+            if (layer == Layer::Lower && lower_index >= 0) {
+                bk = self->ovl_->backend_of(Layer::Lower, lower_index);
+                if (!bk || bk->open(rel, &fh, false) != 0)
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+            } else {
+                if (self->ovl_->open_ex(rel, false, &fh, &layer, &lower_index) != 0)
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                bk = self->ovl_->backend_of(layer, lower_index);
+            }
             temp_open = true;
+        } else if (!bk) {
+            bk = self->ovl_->backend_of(layer, lower_index);
         }
-        Backend *bk = self->ovl_->backend_of(layer, lower_index);
         if (!bk) {
             if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
             return STATUS_INVALID_DEVICE_REQUEST;
@@ -522,6 +991,8 @@ private:
         int rc = bk->read(fh, Buffer, BufferLength, (uint64_t)Offset, &rd);
         if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
         if (rc != 0) return STATUS_UNSUCCESSFUL;
+        self->cb_read_calls_.fetch_add(1, std::memory_order_relaxed);
+        self->cb_read_bytes_.fetch_add(rd, std::memory_order_relaxed);
         *pReadBytes = (DWORD)rd;
         return STATUS_SUCCESS;
     }
@@ -529,10 +1000,12 @@ private:
     static NTSTATUS cb_write(LPCWSTR FileName, LPCVOID Buffer, DWORD NumberOfBytesToWrite,
                              LPDWORD pNumberOfBytesWritten, LONGLONG Offset,
                              PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!self || !self->ovl_ || !ctx)
             return STATUS_INVALID_DEVICE_REQUEST;
+        if (self->read_only_)
+            return STATUS_MEDIA_WRITE_PROTECTED;
         std::wstring rel = ctx->rel_path.empty() ? rel_path(FileName) : ctx->rel_path;
         FileHandle fh = ctx->fh;
         Layer layer = ctx->layer;
@@ -549,8 +1022,11 @@ private:
             if (self->ovl_->open_ex(rel, true, &fh, &layer, &lower_index) != 0)
                 return STATUS_ACCESS_DENIED;
             ctx->fh = fh;
+            ctx->bk = self->ovl_->upper_backend();
             ctx->layer = layer;
             ctx->lower_index = lower_index;   // copy-up 后应为 Upper/-1
+            ctx->has_cached_stat = false;
+            self->meta_cache_.invalidate(rel);
         }
         Backend *bk = self->ovl_->upper_backend();
         uint64_t write_offset = (Offset < 0) ? 0ULL : (uint64_t)Offset;
@@ -584,19 +1060,29 @@ private:
 
     static NTSTATUS cb_get_info(LPCWSTR FileName, BY_HANDLE_FILE_INFORMATION *buf,
                                 PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
         auto *ctx = (DokanFileCtx *)fi->Context;
+        // 不可变 Lower 句柄快路径：零锁零 lookup 直接回填缓存 stat
+        if (ctx && ctx->has_cached_stat && ctx->layer == Layer::Lower &&
+            !ctx->modified && !ctx->deleted) {
+            stat_to_finfo(ctx->cached_stat, buf);
+            return STATUS_SUCCESS;
+        }
+        DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
-        std::wstring rel = rel_path(FileName);
+        std::wstring rel = (ctx && !ctx->rel_path.empty()) ? ctx->rel_path : rel_path(FileName);
         FileStat st;
         if (ctx && ctx->layer == Layer::Upper) {
             Backend *bk = self->ovl_->backend_of(ctx->layer, ctx->lower_index);
             if (!bk || bk->stat(rel, &st) != 0) return STATUS_OBJECT_NAME_NOT_FOUND;
         } else {
-            LookupResult r = self->ovl_->lookup(rel);
+            LookupResult r = self->cached_lookup(rel, nullptr);
             if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             st = r.stat;
+            if (ctx && r.layer == Layer::Lower && !ctx->modified && !ctx->deleted) {
+                ctx->cached_stat = st;
+                ctx->has_cached_stat = true;
+            }
         }
         stat_to_finfo(st, buf);
         return STATUS_SUCCESS;
@@ -605,13 +1091,55 @@ private:
     static NTSTATUS cb_find_files(LPCWSTR FileName,
                                   PFillFindData pFillFindData,
                                   PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
+        return cb_find_files_with_pattern(FileName, L"*", pFillFindData, fi);
+    }
+
+    static NTSTATUS cb_find_files_with_pattern(LPCWSTR FileName,
+                                               LPCWSTR SearchPattern,
+                                               PFillFindData pFillFindData,
+                                               PDOKAN_FILE_INFO fi) {
+        DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
         std::wstring rel = rel_path(FileName);
+
+        const bool match_all = !SearchPattern || SearchPattern[0] == L'\0' ||
+                               wcscmp(SearchPattern, L"*") == 0 ||
+                               wcscmp(SearchPattern, L"*.*") == 0;
+        if (!match_all && !has_dos_wildcards(SearchPattern) &&
+            wcscmp(SearchPattern, L".") != 0 && wcscmp(SearchPattern, L"..") != 0) {
+            // 精确单文件名查询快路径：O(1) lookup，避免枚举整个目录
+            std::wstring child_rel = rel.empty()
+                ? std::wstring(SearchPattern)
+                : (rel + L"\\" + SearchPattern);
+            std::wstring canonical;
+            LookupResult r = self->cached_lookup(child_rel, nullptr, &canonical);
+            if (r.layer == Layer::Upper || r.layer == Layer::Lower) {
+                DirEntry e;
+                e.name = canonical.empty() ? std::wstring(SearchPattern) : canonical;
+                e.attributes = r.stat.attributes;
+                if (r.stat.is_directory) e.attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                e.file_size = r.stat.file_size;
+                e.creation_time = r.stat.creation_time;
+                e.last_access_time = r.stat.last_access_time;
+                e.last_write_time = r.stat.last_write_time;
+                WIN32_FIND_DATAW fd;
+                stat_to_find(e, &fd);
+                pFillFindData(&fd, fi);
+            }
+            return STATUS_SUCCESS;
+        }
+
         std::vector<DirEntry> entries;
         if (self->ovl_->readdir(rel, &entries) != 0)
             return STATUS_UNSUCCESSFUL;
-        for (auto &e : entries) {
+        if (self->read_only_ && self->ovl_->lowers().size() == 1) {
+            self->meta_cache_.put_dir_entries(rel, entries, 0);
+        }
+        for (const auto &e : entries) {
+            if (!match_all &&
+                !DokanIsNameInExpression(SearchPattern, e.name.c_str(), TRUE)) {
+                continue;
+            }
             WIN32_FIND_DATAW fd;
             stat_to_find(e, &fd);
             if (pFillFindData(&fd, fi))
@@ -621,8 +1149,9 @@ private:
     }
 
     static NTSTATUS cb_delete_file(LPCWSTR FileName, PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
+        if (self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
         auto *ctx = (DokanFileCtx *)fi->Context;
         std::wstring rel = rel_path(FileName);
         const auto pre = self->ovl_->lookup(rel);
@@ -636,6 +1165,7 @@ private:
         if (ctx && ctx->fh) {
             self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
             ctx->fh = nullptr;
+            ctx->bk = nullptr;
         }
         // 立即执行删除（whiteout 语义，与 unionfs/WinFsp 一致）
         // 注：原实现仅设 DeletePending 等 Cleanup，但 Dokan 的 DeletePending
@@ -645,6 +1175,8 @@ private:
         int rc = self->ovl_->delete_path(rel);
         if (rc != 0 && rc != ENOENT)
             return STATUS_UNSUCCESSFUL;
+        if (is_dir) self->meta_cache_.clear();
+        else self->meta_cache_.invalidate(rel);
         self->notify_change(ViewChangeKind::Subtree, rel);
         if (!ctx || !ctx->deleted) {
             if (ctx) ctx->deleted = true;
@@ -662,8 +1194,9 @@ private:
 
     static NTSTATUS cb_move(LPCWSTR FileName, LPCWSTR NewFileName,
                             BOOL ReplaceIfExisting, PDOKAN_FILE_INFO fi) {
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
+        if (self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
         auto *ctx = (DokanFileCtx *)fi->Context;
         std::wstring from = rel_path(FileName);
         std::wstring to = rel_path(NewFileName);
@@ -678,7 +1211,16 @@ private:
         }
         int rc = self->ovl_->rename(from, to);
         if (rc != 0) return STATUS_OBJECT_NAME_NOT_FOUND;
-        if (ctx) ctx->rel_path = to;
+        if (is_dir) {
+            self->meta_cache_.clear();
+        } else {
+            self->meta_cache_.invalidate(from);
+            self->meta_cache_.invalidate(to);
+        }
+        if (ctx) {
+            ctx->rel_path = to;
+            ctx->has_cached_stat = false;
+        }
         self->notify_change(ViewChangeKind::Subtree, from);
         self->notify_change(ViewChangeKind::Subtree, to);
         const auto scope = is_dir ? ViewMutationScope::Subtree : ViewMutationScope::Path;
@@ -687,6 +1229,9 @@ private:
     }
 
     static NTSTATUS cb_set_eof(LPCWSTR FileName, LONGLONG Length, PDOKAN_FILE_INFO fi) {
+        DokanFrontend *self = self_from(fi);
+        if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
+        if (self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!ctx || !ctx->fh || ctx->layer != Layer::Upper)
             return STATUS_ACCESS_DENIED;
@@ -697,16 +1242,16 @@ private:
         if (!SetEndOfFile((HANDLE)ctx->fh))
             return STATUS_UNSUCCESSFUL;
         ctx->modified = true;
-        if (g_self)
-            g_self->notify_change(ViewChangeKind::Path, rel_path(FileName));
+        self->notify_change(ViewChangeKind::Path, rel_path(FileName));
         return STATUS_SUCCESS;
     }
 
     static NTSTATUS cb_set_attrs(LPCWSTR FileName, DWORD FileAttributes,
                                  PDOKAN_FILE_INFO fi) {
         // lower 只读；upper 文件直接设置属性
-        DokanFrontend *self = g_self;
+        DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
+        if (self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
         std::wstring rel = rel_path(FileName);
         Backend *bk = self->ovl_->upper_backend();
         if (!bk->exists(rel)) return STATUS_ACCESS_DENIED;
@@ -722,7 +1267,9 @@ private:
                                 CONST FILETIME *LastWriteTime,
                                 PDOKAN_FILE_INFO fi) {
         (void)FileName; (void)CreationTime; (void)LastAccessTime;
-        (void)LastWriteTime; (void)fi;
+        (void)LastWriteTime;
+        DokanFrontend *self = self_from(fi);
+        if (self && self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
         return STATUS_SUCCESS;
     }
 
@@ -730,13 +1277,19 @@ private:
                                   PULONGLONG TotalNumberOfBytes,
                                   PULONGLONG TotalNumberOfFreeBytes,
                                   PDOKAN_FILE_INFO fi) {
-        (void)fi;
-        ULARGE_INTEGER free_, total_;
+        DokanFrontend *self = self_from(fi);
+        ULARGE_INTEGER free_{}, total_{};
         if (!GetDiskFreeSpaceExW(nullptr, &free_, &total_, nullptr))
             return STATUS_UNSUCCESSFUL;
-        *FreeBytesAvailable = free_.QuadPart;
-        *TotalNumberOfBytes = total_.QuadPart;
-        *TotalNumberOfFreeBytes = free_.QuadPart;
+        if (self && self->read_only_) {
+            *FreeBytesAvailable = 0;
+            *TotalNumberOfBytes = total_.QuadPart;
+            *TotalNumberOfFreeBytes = 0;
+        } else {
+            *FreeBytesAvailable = free_.QuadPart;
+            *TotalNumberOfBytes = total_.QuadPart;
+            *TotalNumberOfFreeBytes = free_.QuadPart;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -747,32 +1300,43 @@ private:
                                    LPWSTR FileSystemNameBuffer,
                                    DWORD FileSystemNameSize,
                                    PDOKAN_FILE_INFO fi) {
-        (void)fi;
+        DokanFrontend *self = self_from(fi);
         // 受缓冲区大小限制的有界拷贝（Dokan 传入的缓冲区可能很小）
         if (VolumeNameSize > 0) {
-            wcsncpy(VolumeNameBuffer, L"unionfs", VolumeNameSize - 1);
+            wcsncpy(VolumeNameBuffer, L"PlyFS", VolumeNameSize - 1);
             VolumeNameBuffer[VolumeNameSize - 1] = L'\0';
         }
         if (FileSystemNameSize > 0) {
-            wcsncpy(FileSystemNameBuffer, L"unionfs", FileSystemNameSize - 1);
+            // 报告 NTFS 以保持与 Windows 工具链（git、MSVC、编辑器等）的兼容性
+            wcsncpy(FileSystemNameBuffer, L"NTFS", FileSystemNameSize - 1);
             FileSystemNameBuffer[FileSystemNameSize - 1] = L'\0';
         }
         *VolumeSerialNumber = 0x556e696f;
         *MaximumComponentLength = 255;
-        *FileSystemFlags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
-                           FILE_UNICODE_ON_DISK | FILE_SUPPORTS_REMOTE_STORAGE;
+        DWORD flags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+                      FILE_UNICODE_ON_DISK;
+        if (self && self->read_only_)
+            flags |= FILE_READ_ONLY_VOLUME;
+        *FileSystemFlags = flags;
         return STATUS_SUCCESS;
     }
 
-    static NTSTATUS cb_mounted(LPCWSTR, PDOKAN_FILE_INFO) {
-        if (g_self)
-            g_self->signal_ready(0);
+    static NTSTATUS cb_mounted(LPCWSTR MountPoint, PDOKAN_FILE_INFO fi) {
+        DokanFrontend *self = self_from(fi);
+        if (self) {
+            self->signal_ready(0);
+            if (self->stop_requested_.load() && MountPoint && MountPoint[0] != L'\0') {
+                DokanRemoveMountPoint(MountPoint);
+            }
+        }
         return STATUS_SUCCESS;
     }
 
-    static NTSTATUS cb_unmounted(PDOKAN_FILE_INFO) {
-        if (g_self && g_self->ready_result_ == EINPROGRESS)
-            g_self->signal_ready(EIO);
+    static NTSTATUS cb_unmounted(PDOKAN_FILE_INFO fi) {
+        if (DokanFrontend *self = self_from(fi)) {
+            if (self->ready_result_ == EINPROGRESS)
+                self->signal_ready(EIO);
+        }
         return STATUS_SUCCESS;
     }
 
@@ -801,19 +1365,170 @@ private:
         if (old) old->close();
     }
 
+    static uint64_t steady_now_ms() noexcept {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
+
+    void touch_io() noexcept {
+        last_io_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+    }
+
+    void append_worker_stats_log(const char *event_name) noexcept {
+        if (!ovl_ || !event_name) return;
+        const uint64_t reads = cb_read_calls_.load(std::memory_order_relaxed);
+        const uint64_t bytes = cb_read_bytes_.load(std::memory_order_relaxed);
+        if (reads == 0 && std::strcmp(event_name, "active") == 0) return;
+
+        std::string backend_stats;
+        for (const auto &lower : ovl_->lowers()) {
+            if (!lower) continue;
+            const std::string s = lower->format_cache_stats();
+            if (!s.empty()) {
+                if (!backend_stats.empty()) backend_stats += " | ";
+                backend_stats += s;
+            }
+        }
+
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        const double read_mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+        const double avg_kb = reads > 0 ? (static_cast<double>(bytes) / static_cast<double>(reads) / 1024.0) : 0.0;
+        char line[1024]{};
+        const int len = std::snprintf(
+            line, sizeof(line),
+            "%04u-%02u-%02u %02u:%02u:%02u pid=%lu event=%s dokan_reads=%llu dokan_read_mb=%.1f avg_read_kb=%.1f %s\r\n",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+            static_cast<unsigned long>(GetCurrentProcessId()),
+            event_name,
+            static_cast<unsigned long long>(reads), read_mb, avg_kb,
+            backend_stats.c_str());
+        if (len <= 0) return;
+
+        auto try_append = [&](const std::wstring &dir_path) -> bool {
+            if (dir_path.empty()) return false;
+            CreateDirectoryW(dir_path.c_str(), nullptr);
+            const std::wstring log_path = dir_path + L"\\plyfs-worker-stats.log";
+            HANDLE h = CreateFileW(log_path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            LARGE_INTEGER fsz{};
+            if (GetFileSizeEx(h, &fsz) && fsz.QuadPart > 2LL * 1024LL * 1024LL) {
+                CloseHandle(h);
+                h = CreateFileW(log_path.c_str(), GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE) return false;
+            }
+            DWORD written = 0;
+            const BOOL ok = WriteFile(h, line, static_cast<DWORD>(len), &written, nullptr);
+            CloseHandle(h);
+            return ok != FALSE;
+        };
+
+        if (!try_append(L"C:\\ProgramData\\PlyFS\\logs")) {
+            wchar_t local_app[MAX_PATH]{};
+            if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH) > 0) {
+                const std::wstring base = std::wstring(local_app) + L"\\PlyFS";
+                CreateDirectoryW(base.c_str(), nullptr);
+                (void)try_append(base + L"\\logs");
+            }
+        }
+    }
+
+    // 仅在挂载点全局空闲超过 idle_ttl_sec_ 后才触发缓存收缩，活跃游戏期绝不打扰热缓存。
+    void start_idle_trim_thread() {
+        stop_idle_trim_thread();
+        if (idle_ttl_sec_ == 0 || !ovl_) return;
+        touch_io();
+        {
+            std::lock_guard<std::mutex> lk(idle_trim_mu_);
+            idle_trim_stop_ = false;
+        }
+        const uint64_t ttl_sec = idle_ttl_sec_;
+        const uint64_t check_sec = (ttl_sec / 4ULL < 5ULL)
+            ? 5ULL
+            : ((ttl_sec / 4ULL > 30ULL) ? 30ULL : (ttl_sec / 4ULL));
+        idle_trim_thread_ = std::thread([this, ttl_sec, check_sec]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            uint64_t last_trimmed_io_ms = 0;
+            uint64_t last_logged_reads = 0;
+            uint64_t last_active_log_ms = steady_now_ms();
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(idle_trim_mu_);
+                    if (idle_trim_cv_.wait_for(lk, std::chrono::seconds(check_sec),
+                                               [this] { return idle_trim_stop_; })) {
+                        break;
+                    }
+                }
+                const uint64_t now = steady_now_ms();
+                const uint64_t cur_reads = cb_read_calls_.load(std::memory_order_relaxed);
+                if (cur_reads != last_logged_reads && now >= last_active_log_ms &&
+                    (now - last_active_log_ms) >= 60000ULL) {
+                    append_worker_stats_log("active");
+                    last_logged_reads = cur_reads;
+                    last_active_log_ms = now;
+                }
+                const uint64_t last_io = last_io_ms_.load(std::memory_order_relaxed);
+                if (last_io == last_trimmed_io_ms) continue;
+                if (now < last_io || (now - last_io) < ttl_sec * 1000ULL) continue;
+
+                append_worker_stats_log("pre_idle_trim");
+                meta_cache_.clear();
+                if (ovl_) {
+                    for (const auto &lower : ovl_->lowers()) {
+                        if (lower) lower->trim_idle_caches(ttl_sec);
+                    }
+                    if (auto *upper = ovl_->upper_backend()) {
+                        upper->trim_idle_caches(ttl_sec);
+                    }
+                }
+                append_worker_stats_log("post_idle_trim");
+                last_logged_reads = cb_read_calls_.load(std::memory_order_relaxed);
+                last_active_log_ms = steady_now_ms();
+                last_trimmed_io_ms = last_io;
+            }
+        });
+    }
+
+    void stop_idle_trim_thread() {
+        {
+            std::lock_guard<std::mutex> lk(idle_trim_mu_);
+            idle_trim_stop_ = true;
+        }
+        idle_trim_cv_.notify_all();
+        if (idle_trim_thread_.joinable()) {
+            idle_trim_thread_.join();
+        }
+    }
+
     std::unique_ptr<OverlayFs> ovl_;
+    DokanMetaCache meta_cache_;
+    uint64_t idle_ttl_sec_ = 180;
+    std::atomic<uint64_t> last_io_ms_{steady_now_ms()};
+    std::atomic<uint64_t> cb_read_calls_{0};
+    std::atomic<uint64_t> cb_read_bytes_{0};
+    std::mutex idle_trim_mu_;
+    std::condition_variable idle_trim_cv_;
+    bool idle_trim_stop_ = false;
+    std::thread idle_trim_thread_;
     HANDLE ready_event_ = nullptr;
     std::atomic<int> ready_result_{EINPROGRESS};
+    std::atomic<bool> stop_requested_{false};
     std::mutex view_mutex_;
     std::shared_ptr<OverlayViewSource> view_source_;
     std::mutex mutation_mutex_;
     std::shared_ptr<ViewMutationDispatcher> mutation_dispatcher_;
     bool mounted_ = false;
+    bool read_only_ = false;
+    std::wstring active_mount_point_;
     std::string error_;
     FrontendConfig config_;
 };
-
-DokanFrontend *DokanFrontend::g_self = nullptr;
 
 // ------------------------------------------------------------------
 // 插件导出（dokany-frontend.dll，LGPL 边界）
@@ -824,10 +1539,23 @@ static std::unique_ptr<VfsFrontend> create_dokan_frontend(const FrontendConfig &
     return std::make_unique<DokanFrontend>(config);
 }
 
-// Dokan 可用性：dokan2.dll 存在（运行时库）
+// Dokan 可用性：不仅确认 dokan2.dll 存在，还探测 dokan2 内核驱动处于运行态。
 static bool dokan_available() {
-    return GetFileAttributesA("C:\\Windows\\System32\\dokan2.dll")
-           != INVALID_FILE_ATTRIBUTES;
+    bool loaded_here = false;
+    HMODULE mod = GetModuleHandleW(L"dokan2.dll");
+    if (!mod) {
+        mod = LoadLibraryExW(L"dokan2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        loaded_here = (mod != nullptr);
+    }
+    if (!mod)
+        return false;
+    using DokanDriverVersionFn = ULONG(DOKANAPI *)();
+    auto fn = reinterpret_cast<DokanDriverVersionFn>(
+        GetProcAddress(mod, "DokanDriverVersion"));
+    const bool ready = (fn != nullptr) && (fn() != 0);
+    if (loaded_here)
+        FreeLibrary(mod);
+    return ready;
 }
 
 extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {

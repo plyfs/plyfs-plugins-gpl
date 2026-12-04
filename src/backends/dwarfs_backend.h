@@ -2,11 +2,12 @@
 #include "vfsbridge/backend.h"
 #include "dwarfs_cache.h"
 #include <windows.h>
-#include <shared_mutex>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 
 /**
  * DwarfsBackend — reads a DwarFS compressed image.
@@ -46,6 +47,21 @@ public:
     int rollback(const std::wstring &, const std::wstring &) override { return EROFS; }
     bool is_loaded() const { return dll_ != nullptr && fs_ != nullptr; }
 
+    void configure_cache(const BackendCacheHints &hints) override;
+    void trim_idle_caches(uint64_t idle_sec) override;
+    std::string format_cache_stats() const override;
+
+    struct BackendCacheStats {
+        size_t dir_cache_dirs = 0;
+        size_t dir_cache_entries = 0;
+        size_t dir_cache_max_entries = 0;
+        size_t neg_cache_entries = 0;
+        size_t neg_cache_max_entries = 0;
+        DwarfsCacheStats dwarfs_cache;
+    };
+    BackendCacheStats cache_stats() const;
+    void set_metadata_cache_limits(size_t dir_max_entries, size_t neg_max_entries);
+
 private:
     std::wstring image_path_;
     HMODULE      dll_ = nullptr;
@@ -73,6 +89,20 @@ private:
     typedef dwarfs_file* (*PFN_dwarfs_open_file)(dwarfs_fs*, const char*);
     typedef int64_t      (*PFN_dwarfs_read)(dwarfs_file*, char*, uint64_t, uint64_t);
     typedef void         (*PFN_dwarfs_close_file)(dwarfs_file*);
+    struct dwarfs_stats_t {
+        uint64_t read_calls;
+        uint64_t read_bytes;
+        uint64_t block_alloc_calls;
+        uint64_t block_pool_hits;
+        uint64_t block_os_allocs;
+        uint64_t block_os_frees;
+        uint64_t block_alloc_bytes_total;
+        uint64_t block_active_bytes;
+        uint64_t block_pooled_bytes;
+    };
+
+    typedef int          (*PFN_dwarfs_trim_idle)(dwarfs_fs*, uint64_t);
+    typedef int          (*PFN_dwarfs_get_stats)(dwarfs_fs*, dwarfs_stats_t*);
 
     PFN_dwarfs_open       fp_open       = nullptr;
     PFN_dwarfs_open_section fp_open_section = nullptr;
@@ -85,16 +115,20 @@ private:
     PFN_dwarfs_open_file  fp_open_file  = nullptr;
     PFN_dwarfs_read       fp_read       = nullptr;
     PFN_dwarfs_close_file fp_close_file = nullptr;
+    PFN_dwarfs_trim_idle  fp_trim_idle  = nullptr;
+    PFN_dwarfs_get_stats  fp_get_stats  = nullptr;
 
     /* File type constants matching dwarfs C API */
     enum { DWARFS_FILE=0100000, DWARFS_DIR=0040000, DWARFS_SYMLINK=0120000 };
 
     dwarfs_fs* fs_ = nullptr;
 
-    // 惰性文件句柄：不持有 dwarfs_file*（读操作走 DwarfsCache，
-    // 由 handle/data 缓存统一管理打开与关闭）
+    // 轻量文件句柄：直接持有 dwarfs_file*（纯内存 inode 包装，零 OS 句柄），
+    // 小文件走 L1 DwarfsCache::data_，大文件完全无锁直调 dwarfs_read。
     struct FileHandleInternal {
-        std::string path;   // resolve 后的 UTF-8 路径
+        std::string path;          // resolve 后的 UTF-8 路径
+        dwarfs_file *dfh = nullptr;
+        uint64_t file_size = 0;
         bool is_dir = false;
     };
 
@@ -114,11 +148,32 @@ private:
     std::wstring find_child_case(const std::wstring &parent, const std::wstring &name);
 
     static std::wstring to_lower(const std::wstring &s);
+    static uint64_t now_ms() noexcept;
+    void apply_env_cache_limits();
 
-    mutable std::shared_mutex cache_mutex_;
-    std::unordered_map<std::wstring, std::unordered_map<std::wstring, std::wstring>>
-        dir_cache_;   // lower(parent) -> { lower(name) -> actual(name) }
-    std::unordered_set<std::wstring> neg_cache_;   // 已确认不存在的 lower(path)
+    struct DirCacheEntry {
+        std::vector<std::pair<std::wstring, std::wstring>> children;
+        std::list<std::wstring>::iterator lru_it;
+        uint64_t last_access_ms = 0;
+    };
+    struct NegCacheEntry {
+        std::list<std::wstring>::iterator lru_it;
+        uint64_t last_access_ms = 0;
+    };
+
+    mutable std::mutex cache_mutex_;
+    std::unordered_map<std::wstring, DirCacheEntry> dir_cache_;
+    std::list<std::wstring> dir_lru_;
+    size_t dir_total_entries_ = 0;
+    size_t dir_max_entries_ = 65536;
+
+    std::unordered_map<std::wstring, NegCacheEntry> neg_cache_;
+    std::list<std::wstring> neg_lru_;
+    size_t neg_max_entries_ = 16384;
+    uint64_t neg_ttl_ms_ = 60000;
+
+    bool has_env_data_cache_override_ = false;
+    bool section_mode_ = false;
 
     bool load_dll();
     void unload_dll();
