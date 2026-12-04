@@ -24,8 +24,8 @@
 #endif
 
 #include "winfsp_adapter.h"
-#include "../../vfsbridge/vfsbridge.h"
-#include "../../runtime/mount_plan/format_probe.h"
+#include "vfsbridge/vfsbridge.h"
+#include "runtime/mount_plan/format_probe.h"
 #include <strsafe.h>
 #include <cstdlib>
 #include <cstring>

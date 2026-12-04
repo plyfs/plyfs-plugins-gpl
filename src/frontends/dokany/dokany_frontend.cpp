@@ -16,13 +16,13 @@
  * 构建：链接 vfsbridge.dll + dokan2.lib（LGPL v3）
  */
 
-#include "../../contracts/fastfs_runtime_contract.h"
-#include "../../vfsbridge/vfsbridge.h"
-#include "../../vfsbridge/view_mutation.h"
-#include "../../runtime/mount_plan/format_probe.h"
-#include "../../unionfs/overlayfs.h"
-#include "../../unionfs/overlay_view_source.h"
-#include "../../vfsbridge/backend.h"
+#include "contracts/fastfs_runtime_contract.h"
+#include "vfsbridge/vfsbridge.h"
+#include "vfsbridge/view_mutation.h"
+#include "runtime/mount_plan/format_probe.h"
+#include "unionfs/overlayfs.h"
+#include "unionfs/overlay_view_source.h"
+#include "vfsbridge/backend.h"
 #include <windows.h>
 #include "dokan.h"
 #include <string>

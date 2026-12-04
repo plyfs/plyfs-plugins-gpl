@@ -11,10 +11,10 @@
  * 隔离了 GPLv3+例外 的许可证影响。Overlay Engine / Backend 保持独立。
  */
 
-#include "../../contracts/fastfs_runtime_contract.h"
-#include "../../vfsbridge/vfsbridge.h"
-#include "../../vfsbridge/view_mutation.h"
-#include "../../unionfs/overlay_view_source.h"
+#include "contracts/fastfs_runtime_contract.h"
+#include "vfsbridge/vfsbridge.h"
+#include "vfsbridge/view_mutation.h"
+#include "unionfs/overlay_view_source.h"
 #include <windows.h>
 #ifdef _ReadWriteBarrier
 #undef _ReadWriteBarrier
