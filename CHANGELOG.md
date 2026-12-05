@@ -2,6 +2,11 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.2.3] - 2026-12-05 (Dokany Concurrent Unmount BSOD Hotfix)
+
+### Fixed
+- **Dokany 2 Concurrent Unmount BSOD (`dokan-dev/dokany#1335`)**: Added `DokanUnmountGuard` lifecycle state machine (`Idle`/`Starting`/`Mounted`/`Unmounting`/`Stopped`) and process-wide serialized `DokanRemoveMountPoint` dispatch in `dokany-frontend.dll`. Guarantees `FSCTL_EVENT_RELEASE` is issued at most once per mount lifecycle, defers `Starting`-phase stops onto a joined helper thread after `cb_mounted()` returns, and suppresses duplicate `DokanRemoveMountPoint` calls from `cb_unmounted()`, `unmount()`, and `~DokanFrontend()`.
+
 ## [0.1.2-rc1] - 2026-11-29 (`M2.4` Streaming Archives, East Asian Encoding & Installer Polish)
 
 ### Added

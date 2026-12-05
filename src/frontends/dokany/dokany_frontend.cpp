@@ -24,6 +24,7 @@
 #include "unionfs/overlay_view_source.h"
 #include "vfsbridge/backend.h"
 #include "frontends/common/null_readonly_upper_backend.h"
+#include "dokany_unmount_guard.h"
 #include <windows.h>
 #include "dokan.h"
 #include <string>
@@ -306,7 +307,7 @@ public:
         if (mounted_) return 0;
         ResetEvent(ready_event_);
         ready_result_ = EINPROGRESS;
-        stop_requested_ = false;
+        unmount_guard_.reset();
 
         // 组装 lower 层（从底到顶）
         std::vector<std::wstring> lower_paths = config_.lower_paths;
@@ -426,6 +427,12 @@ public:
             mp.push_back(L'\\');
         active_mount_point_ = mp;
 
+        if (!unmount_guard_.begin_start(mp)) {
+            if (ready_result_ == EINPROGRESS)
+                signal_ready(ECANCELED);
+            return 0;
+        }
+
         // 若上次进程异常退出在挂载点留下了悬空 Dokan 卷联接，先安全自愈再挂载
         cleanup_dangling_mount_point(mp);
         if (!is_drive_letter &&
@@ -473,6 +480,8 @@ public:
             DokanLibraryGuard dokan_guard;
             rc = DokanMain(&opt, &ops);
         }
+        unmount_guard_.on_run_exited();
+        join_deferred_stop_thread();
         stop_idle_trim_thread();
         if (rc != DOKAN_SUCCESS) {
             error_ = "DokanMain failed (rc=" + std::to_string(rc) +
@@ -491,12 +500,10 @@ public:
     }
 
     void stop() override {
-        stop_requested_ = true;
-        const std::wstring &mp = !active_mount_point_.empty()
-            ? active_mount_point_
-            : config_.mount_point;
-        if (!mp.empty())
-            DokanRemoveMountPoint(mp.c_str());
+        std::wstring mp;
+        if (unmount_guard_.request_stop(&mp)) {
+            invoke_remove_mount_point_serialized(mp);
+        }
     }
 
     int wait_ready(uint32_t timeout_ms) override {
@@ -520,6 +527,7 @@ public:
 
     void unmount() override {
         stop();
+        join_deferred_stop_thread();
         stop_idle_trim_thread();
         append_worker_stats_log("unmount");
         detach_view_source();
@@ -1374,9 +1382,15 @@ private:
     static NTSTATUS cb_mounted(LPCWSTR MountPoint, PDOKAN_FILE_INFO fi) {
         DokanFrontend *self = self_from(fi);
         if (self) {
-            self->signal_ready(0);
-            if (self->stop_requested_.load() && MountPoint && MountPoint[0] != L'\0') {
-                DokanRemoveMountPoint(MountPoint);
+            std::wstring deferred_mp;
+            const bool need_remove = self->unmount_guard_.on_mounted(MountPoint, &deferred_mp);
+            if (need_remove) {
+                // Starting 阶段已收到 stop()：先通知就绪事件（避免 wait_ready 悬空），
+                // 再由专用线程在回调返回后单次卸载，避免与 stop() 并发或回调内重入。
+                self->signal_ready(ECANCELED);
+                self->dispatch_deferred_remove(std::move(deferred_mp));
+            } else {
+                self->signal_ready(0);
             }
         }
         return STATUS_SUCCESS;
@@ -1384,6 +1398,7 @@ private:
 
     static NTSTATUS cb_unmounted(PDOKAN_FILE_INFO fi) {
         if (DokanFrontend *self = self_from(fi)) {
+            self->unmount_guard_.on_unmounted();
             if (self->ready_result_ == EINPROGRESS)
                 self->signal_ready(EIO);
         }
@@ -1566,9 +1581,47 @@ private:
     std::condition_variable idle_trim_cv_;
     bool idle_trim_stop_ = false;
     std::thread idle_trim_thread_;
+    static void invoke_remove_mount_point_serialized(const std::wstring &mp) noexcept {
+        if (mp.empty()) return;
+        // 进程内串行化 FSCTL_EVENT_RELEASE，配合 DokanUnmountGuard 彻底规避
+        // dokan2.sys!DokanEventRelease 并发重入竞态（dokany#1335）。
+        static std::mutex g_dokan_remove_mu;
+        std::lock_guard<std::mutex> lk(g_dokan_remove_mu);
+        DokanRemoveMountPoint(mp.c_str());
+    }
+
+    void dispatch_deferred_remove(std::wstring mp) {
+        if (mp.empty()) return;
+        std::lock_guard<std::mutex> lk(deferred_stop_mu_);
+        if (deferred_stop_thread_.joinable()) {
+            // 不可能发生（unmount_guard_ 保证 <=1 次），兜底防御。
+            return;
+        }
+        try {
+            deferred_stop_thread_ = std::thread([mp = std::move(mp)]() {
+                invoke_remove_mount_point_serialized(mp);
+            });
+        } catch (...) {
+            invoke_remove_mount_point_serialized(mp);
+        }
+    }
+
+    void join_deferred_stop_thread() {
+        std::thread t;
+        {
+            std::lock_guard<std::mutex> lk(deferred_stop_mu_);
+            t = std::move(deferred_stop_thread_);
+        }
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+
     HANDLE ready_event_ = nullptr;
     std::atomic<int> ready_result_{EINPROGRESS};
-    std::atomic<bool> stop_requested_{false};
+    plyfs::frontends::dokany::DokanUnmountGuard unmount_guard_;
+    std::mutex deferred_stop_mu_;
+    std::thread deferred_stop_thread_;
     std::mutex view_mutex_;
     std::shared_ptr<OverlayViewSource> view_source_;
     std::mutex mutation_mutex_;
