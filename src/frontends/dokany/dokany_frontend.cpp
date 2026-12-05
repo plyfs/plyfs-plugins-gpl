@@ -21,6 +21,7 @@
 #include "vfsbridge/view_mutation.h"
 #include "runtime/mount_plan/format_probe.h"
 #include "unionfs/overlayfs.h"
+#include "unionfs/overlay_filters.h"
 #include "unionfs/overlay_view_source.h"
 #include "vfsbridge/backend.h"
 #include "frontends/common/null_readonly_upper_backend.h"
@@ -371,27 +372,32 @@ public:
         idle_ttl_sec_ = cache_hints.idle_ttl_sec;
         std::vector<std::unique_ptr<Backend>> lowers;
         for (const auto &lp : lower_paths) {
-            BackendPlan plan;
-            std::string probe_error;
-            if (!vfsbridge_resolve_backend(lp, &plan, &probe_error)) {
-                error_ = probe_error + ": " + to_utf8(lp);
-                return 1;
+            std::string bk_name;
+            std::wstring effective_lp = lp;
+            std::wstring plugin_dll;
+            if (!config_.lower_backend_name.empty()) {
+                bk_name = config_.lower_backend_name;
+            } else {
+                BackendPlan plan;
+                std::string probe_error;
+                if (!vfsbridge_resolve_backend(lp, &plan, &probe_error)) {
+                    error_ = probe_error + ": " + to_utf8(lp);
+                    return 1;
+                }
+                bk_name = !plan.backend_name.empty()
+                    ? plan.backend_name
+                    : std::string(vfsbridge_backend_type_name(plan.backend));
+                if (!plan.effective_source_path.empty()) effective_lp = plan.effective_source_path;
+                plugin_dll = !plan.plugin_dll.empty()
+                    ? plan.plugin_dll
+                    : (vfsbridge_backend_plugin_name(plan.backend) ? std::wstring(vfsbridge_backend_plugin_name(plan.backend)) : L"");
             }
-            std::unique_ptr<Backend> bk;
-            const std::string &bk_name = !plan.backend_name.empty()
-                ? plan.backend_name
-                : std::string(vfsbridge_backend_type_name(plan.backend));
-            const std::wstring &effective_lp =
-                !plan.effective_source_path.empty() ? plan.effective_source_path : lp;
             if (!vfsbridge_backend_registered_by_name(bk_name)) {
-                const wchar_t *plugin = !plan.plugin_dll.empty()
-                    ? plan.plugin_dll.c_str()
-                    : vfsbridge_backend_plugin_name(plan.backend);
                 error_ = "backend plugin not loaded: " +
-                    (plugin ? to_utf8(plugin) : bk_name);
+                    (!plugin_dll.empty() ? to_utf8(plugin_dll) : bk_name);
                 return 1;
             }
-            bk = vfsbridge_create_backend_by_name(bk_name, effective_lp);
+            std::unique_ptr<Backend> bk = vfsbridge_create_backend_by_name(bk_name, effective_lp);
             if (!bk) {
                 error_ = "open lower failed: " + to_utf8(lp) + " (err=" + std::to_string(GetLastError()) + ")";
                 return 1;
@@ -400,7 +406,7 @@ public:
             lowers.push_back(std::move(bk));
         }
 
-        ovl_ = std::make_unique<OverlayFs>(std::move(upper), std::move(lowers));
+        ovl_ = create_filtered_overlay(std::move(upper), std::move(lowers), config_);
         {
             std::lock_guard<std::mutex> lock(view_mutex_);
             view_source_ = std::make_shared<OverlayViewSource>(ovl_.get());
@@ -467,6 +473,7 @@ public:
         ops.DeleteDirectory     = cb_delete_dir;
         ops.MoveFile            = cb_move;
         ops.SetEndOfFile        = cb_set_eof;
+        ops.SetAllocationSize   = cb_set_alloc;
         ops.SetFileAttributes   = cb_set_attrs;
         ops.SetFileTime         = cb_set_time;
         ops.GetDiskFreeSpace    = cb_free_space;
@@ -1302,6 +1309,39 @@ private:
         return STATUS_SUCCESS;
     }
 
+    static NTSTATUS cb_set_alloc(LPCWSTR FileName, LONGLONG AllocSize, PDOKAN_FILE_INFO fi) {
+        DokanFrontend *self = self_from(fi);
+        if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
+        if (self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
+        if (AllocSize < 0) return STATUS_INVALID_PARAMETER;
+        auto *ctx = (DokanFileCtx *)fi->Context;
+        if (!ctx || !ctx->fh || ctx->layer != Layer::Upper)
+            return STATUS_ACCESS_DENIED;
+        std::wstring rel = !ctx->rel_path.empty() ? ctx->rel_path : rel_path(FileName);
+        if (!self->upper_is_ntfs_) {
+            FileStat st{};
+            if (self->ovl_->upper_backend()->stat(rel, &st) == 0 &&
+                static_cast<uint64_t>(AllocSize) < st.file_size) {
+                int trc = self->ovl_->upper_backend()->truncate(
+                    rel, static_cast<uint64_t>(AllocSize));
+                if (trc != 0 && trc != ENOTSUP)
+                    return errno_to_ntstatus(trc);
+                ctx->modified = true;
+                self->notify_change(ViewChangeKind::Path, rel);
+            }
+            return STATUS_SUCCESS;
+        }
+        FILE_ALLOCATION_INFO alloc{};
+        alloc.AllocationSize.QuadPart = AllocSize;
+        if (!SetFileInformationByHandle((HANDLE)ctx->fh, FileAllocationInfo,
+                                        &alloc, sizeof(alloc))) {
+            return STATUS_UNSUCCESSFUL;
+        }
+        ctx->modified = true;
+        self->notify_change(ViewChangeKind::Path, rel);
+        return STATUS_SUCCESS;
+    }
+
     static NTSTATUS cb_set_attrs(LPCWSTR FileName, DWORD FileAttributes,
                                  PDOKAN_FILE_INFO fi) {
         // lower 只读；upper 文件直接设置属性
@@ -1311,8 +1351,28 @@ private:
         if (!self->upper_is_ntfs_)
             return STATUS_SUCCESS;
         std::wstring rel = rel_path(FileName);
+        if (self->ovl_->is_protected_path(rel))
+            return STATUS_MEDIA_WRITE_PROTECTED;
         Backend *bk = self->ovl_->upper_backend();
-        if (!bk->exists(rel)) return STATUS_ACCESS_DENIED;
+        if (!bk->exists(rel)) {
+            LookupResult lr = self->ovl_->lookup(rel);
+            if (lr.layer == Layer::NotFound || lr.layer == Layer::Whiteouted)
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            if (lr.stat.is_directory) {
+                int mrc = self->ovl_->mkdir(rel);
+                if (mrc != 0 && mrc != EEXIST)
+                    return errno_to_ntstatus(mrc);
+            } else {
+                FileHandle fh = nullptr;
+                Layer layer = Layer::NotFound;
+                int li = -1;
+                int orc = self->ovl_->open_ex(rel, true, &fh, &layer, &li);
+                if (orc != 0)
+                    return errno_to_ntstatus(orc);
+                self->ovl_->close_at(fh, layer, li);
+            }
+            self->meta_cache_.invalidate(rel);
+        }
         std::wstring full = bk->base_path() + L"\\" + rel;
         if (!SetFileAttributesW(full.c_str(), FileAttributes))
             return STATUS_UNSUCCESSFUL;

@@ -7,6 +7,7 @@
 #pragma once
 #include "unionfs/overlayfs.h"
 #include "unionfs/overlay_view_source.h"
+#include "vfsbridge/vfsbridge.h"
 #include "vfsbridge/view_mutation.h"
 #include "lower_meta_cache.h"
 #include <winfsp/winfsp.h>
@@ -61,7 +62,8 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     const std::wstring &mount_point,
     const std::wstring &volume_prefix,
     FSP_FILE_SYSTEM **out_filesystem,
-    bool read_only = false);
+    bool read_only = false,
+    const FrontendConfig *overlay_config = nullptr);
 
 /// 删除 OverlayFs 文件系统
 void OverlayFsDelete(FSP_FILE_SYSTEM *filesystem);

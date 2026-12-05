@@ -114,7 +114,8 @@ public:
             config_.mount_point,
             L"",
             &fs_,
-            read_only_);
+            read_only_,
+            &config_);
         if (!NT_SUCCESS(result)) {
             error_ = "OverlayFsCreate failed: 0x" + ntstatus_hex(result);
             signal_ready(EIO);

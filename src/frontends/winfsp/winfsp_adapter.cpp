@@ -24,6 +24,7 @@
 #endif
 
 #include "winfsp_adapter.h"
+#include "unionfs/overlay_filters.h"
 #include "frontends/common/null_readonly_upper_backend.h"
 #include "vfsbridge/vfsbridge.h"
 #include "runtime/mount_plan/format_probe.h"
@@ -1296,7 +1297,8 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     const std::wstring &mount_point,
     const std::wstring &volume_prefix,
     FSP_FILE_SYSTEM **out_filesystem,
-    bool read_only)
+    bool read_only,
+    const FrontendConfig *overlay_config)
 {
     *out_filesystem = nullptr;
 
@@ -1328,13 +1330,20 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
 
     // 统一探测并验证 lower source。后续创建阶段复用同一份 plan，避免
     // 验证和实际创建分别判断后缀而产生分歧。
+    const std::string forced_lower_bk =
+        overlay_config ? overlay_config->lower_backend_name : std::string{};
     std::vector<BackendPlan> lower_plans;
     lower_plans.reserve(lower_paths.size());
     for (const auto &lower_path : lower_paths) {
         BackendPlan plan;
-        std::string probe_error;
-        if (!vfsbridge_resolve_backend(lower_path, &plan, &probe_error)) {
-            return STATUS_INVALID_PARAMETER;
+        if (!forced_lower_bk.empty()) {
+            plan.backend_name = forced_lower_bk;
+            plan.effective_source_path = lower_path;
+        } else {
+            std::string probe_error;
+            if (!vfsbridge_resolve_backend(lower_path, &plan, &probe_error)) {
+                return STATUS_INVALID_PARAMETER;
+            }
         }
         lower_plans.push_back(plan);
     }
@@ -1383,8 +1392,9 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     }
 
     // Create overlay
-    auto overlay = std::make_unique<OverlayFs>(std::move(upper),
-                                               std::move(lowers));
+    std::unique_ptr<OverlayFs> overlay = overlay_config
+        ? create_filtered_overlay(std::move(upper), std::move(lowers), *overlay_config)
+        : std::make_unique<OverlayFs>(std::move(upper), std::move(lowers));
 
     trace_directory_callback("diagnostics-enabled", L"");
 
