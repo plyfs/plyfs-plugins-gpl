@@ -659,9 +659,7 @@ static VOID CbClose(FSP_FILE_SYSTEM *fs,
 
     // Close the handle if still open (not cleaned up)
     if (fc->handle) {
-        Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
-        if (bk)
-            bk->close(fc->handle);
+        ovl->close_at(fc->handle, fc->layer, fc->lower_index);
     }
     if (fc->modified && !fc->deleted) {
         fc->modified = false;
@@ -685,10 +683,16 @@ static NTSTATUS CbRead(FSP_FILE_SYSTEM *fs,
         return STATUS_FILE_IS_A_DIRECTORY;
     }
 
-    // Route read through the correct Backend interface
-    Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+    // Route read through OverlayFs first for sparse COW upper files; fall back to Backend.
     size_t bytes_read = 0;
-    int rc = bk->read(fc->handle, buffer, length, offset, &bytes_read);
+    int rc = ENOTSUP;
+    if (fc->layer == Layer::Upper) {
+        rc = ovl->read(fc->handle, buffer, length, offset, &bytes_read);
+    }
+    if (rc == ENOTSUP) {
+        Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+        rc = bk ? bk->read(fc->handle, buffer, length, offset, &bytes_read) : EIO;
+    }
     if (rc != 0)
         return STATUS_IO_DEVICE_ERROR;  // rc 是 errno，不是 Win32 错误码
     *p_bytes_transferred = (ULONG)bytes_read;
@@ -714,7 +718,17 @@ static NTSTATUS CbWrite(FSP_FILE_SYSTEM *fs,
         return STATUS_ACCESS_DENIED;
     }
 
-    if (!upper_is_ntfs(fs)) {
+    bool is_sparse_cow = false;
+    {
+        OverlayFs *ovl_chk = get_overlay(fs);
+        bool dummy_blk = false;
+        if (ovl_chk && ovl_chk->upper_backend() &&
+            ovl_chk->upper_backend()->query_block(fc->path, 0, &dummy_blk) == 0) {
+            is_sparse_cow = true;
+        }
+    }
+
+    if (!upper_is_ntfs(fs) || is_sparse_cow) {
         OverlayFs *ovl = get_overlay(fs);
         FileStat st{};
         if (ovl->upper_backend()->stat(fc->path, &st) != 0)

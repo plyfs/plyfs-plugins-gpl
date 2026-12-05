@@ -279,6 +279,7 @@ struct DokanFileCtx {
     Layer layer = Layer::NotFound;
     int lower_index = -1;         // 来源 lower 下标（SL-9：多 lower 精确回读）
     bool is_dir = false;
+    bool is_sparse_cow = false;   // 上层稀疏 COW 文件（读写需经 OverlayFs 合并/标记 .cowmap）
     std::wstring rel_path;
     FileStat cached_stat{};       // Lower 不可变元数据缓存（cb_get_info 零锁快路径）
     bool has_cached_stat = false;
@@ -857,6 +858,10 @@ private:
                 rc = self->ovl_->open_ex(ctx->rel_path, for_write, &fh, &layer, &lower_index);
                 if (rc != 0) { delete ctx; return map_overlay_err(rc, STATUS_ACCESS_DENIED); }
                 bk = self->ovl_->backend_of(layer, lower_index);
+                if (layer == Layer::Upper) {
+                    bool dummy = false;
+                    ctx->is_sparse_cow = (self->ovl_->upper_backend()->query_block(ctx->rel_path, 0, &dummy) == 0);
+                }
                 if (layer == Layer::Lower && !for_write && !overwrite) {
                     ctx->cached_stat = r.stat;
                     ctx->has_cached_stat = true;
@@ -864,6 +869,15 @@ private:
                 if (for_write)
                     self->meta_cache_.invalidate(ctx->rel_path);
                 if (overwrite && layer == Layer::Upper) {
+                    if (ctx->is_sparse_cow) {
+                        self->ovl_->close_at(fh, layer, lower_index);
+                        fh = nullptr;
+                        self->ovl_->upper_backend()->unlink(ctx->rel_path + L".cowmap");
+                        int rrc = self->ovl_->open_ex(ctx->rel_path, true, &fh, &layer, &lower_index);
+                        if (rrc != 0) { delete ctx; return map_overlay_err(rrc, STATUS_ACCESS_DENIED); }
+                        bk = self->ovl_->backend_of(layer, lower_index);
+                        ctx->is_sparse_cow = false;
+                    }
                     // 截断（overwrite 语义）
                     if (self->upper_is_ntfs_) {
                         HANDLE h = (HANDLE)fh;
@@ -982,14 +996,16 @@ private:
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!ctx)
             return STATUS_INVALID_DEVICE_REQUEST;
-        // 热路径：零字符串拷贝、零查表直接调用后端 read
+        // 热路径：零字符串拷贝、零查表直接调用后端 read（稀疏 COW 走 OverlayFs 合并读）
         if (ctx->fh && ctx->bk) {
             DokanFrontend *self = self_from(fi);
             if (self) {
                 self->touch_io();
             }
             size_t rd = 0;
-            int rc = ctx->bk->read(ctx->fh, Buffer, BufferLength, (uint64_t)Offset, &rd);
+            int rc = (ctx->is_sparse_cow && self && self->ovl_)
+                ? self->ovl_->read(ctx->fh, Buffer, BufferLength, (uint64_t)Offset, &rd)
+                : ctx->bk->read(ctx->fh, Buffer, BufferLength, (uint64_t)Offset, &rd);
             if (rc != 0) return STATUS_UNSUCCESSFUL;
             if (self) {
                 self->cb_read_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -1007,16 +1023,23 @@ private:
         Layer layer = ctx->layer;
         int lower_index = ctx->lower_index;
         bool temp_open = false;
+        bool is_sparse = ctx->is_sparse_cow;
         Backend *bk = ctx->bk;
         if (!fh) {
             if (layer == Layer::Lower && lower_index >= 0) {
                 bk = self->ovl_->backend_of(Layer::Lower, lower_index);
                 if (!bk || bk->open(rel, &fh, false) != 0)
                     return STATUS_OBJECT_NAME_NOT_FOUND;
+                is_sparse = false;
             } else {
                 if (self->ovl_->open_ex(rel, false, &fh, &layer, &lower_index) != 0)
                     return STATUS_OBJECT_NAME_NOT_FOUND;
                 bk = self->ovl_->backend_of(layer, lower_index);
+                is_sparse = false;
+                if (layer == Layer::Upper) {
+                    bool dummy = false;
+                    is_sparse = (self->ovl_->upper_backend()->query_block(rel, 0, &dummy) == 0);
+                }
             }
             temp_open = true;
         } else if (!bk) {
@@ -1027,7 +1050,9 @@ private:
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         size_t rd = 0;
-        int rc = bk->read(fh, Buffer, BufferLength, (uint64_t)Offset, &rd);
+        int rc = is_sparse
+            ? self->ovl_->read(fh, Buffer, BufferLength, (uint64_t)Offset, &rd)
+            : bk->read(fh, Buffer, BufferLength, (uint64_t)Offset, &rd);
         if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
         if (rc != 0) return STATUS_UNSUCCESSFUL;
         self->cb_read_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -1064,6 +1089,9 @@ private:
             ctx->bk = self->ovl_->upper_backend();
             ctx->layer = layer;
             ctx->lower_index = lower_index;   // copy-up 后应为 Upper/-1
+            bool dummy = false;
+            ctx->is_sparse_cow = (layer == Layer::Upper) &&
+                                 (self->ovl_->upper_backend()->query_block(rel, 0, &dummy) == 0);
             ctx->has_cached_stat = false;
             self->meta_cache_.invalidate(rel);
         }
@@ -1086,8 +1114,8 @@ private:
             }
         }
         size_t written = 0;
-        int rc = bk->write(fh, Buffer, NumberOfBytesToWrite,
-                           write_offset, &written);
+        int rc = self->ovl_->write(fh, Buffer, NumberOfBytesToWrite,
+                                   write_offset, &written);
         if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
         if (rc != 0) return STATUS_UNSUCCESSFUL;
         ctx->modified = true;
