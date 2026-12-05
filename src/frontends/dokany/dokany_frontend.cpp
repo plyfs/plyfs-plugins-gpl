@@ -45,6 +45,12 @@
 #ifndef STATUS_MEDIA_WRITE_PROTECTED
 #define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2L)
 #endif
+#ifndef STATUS_DISK_FULL
+#define STATUS_DISK_FULL ((NTSTATUS)0xC000007FL)
+#endif
+#ifndef STATUS_NOT_SUPPORTED
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL)
+#endif
 
 namespace {
 
@@ -313,6 +319,9 @@ public:
         const bool no_upper =
             config_.upper_path.empty() && !config_.single_layer_writable;
         read_only_ = flag_readonly || no_upper;
+        const std::string effective_upper_name =
+            config_.upper_backend_name.empty() ? std::string("ntfs") : config_.upper_backend_name;
+        upper_is_ntfs_ = !read_only_ && (effective_upper_name == "ntfs");
 
         // 创建 upper 后端：只读挂载使用零 IO 的 NullReadOnlyUpperBackend，
         // 避免在宿主 NTFS 上创建任何上层目录或触发多余元数据查询。
@@ -324,8 +333,7 @@ public:
                 error_ = "upper_path cannot equal mount_point for writable Dokan mount";
                 return 1;
             }
-            const std::string upper_name =
-                config_.upper_backend_name.empty() ? std::string("ntfs") : config_.upper_backend_name;
+            const std::string &upper_name = effective_upper_name;
             BackendDescriptor upper_desc;
             if (!vfsbridge_find_backend_desc(upper_name, &upper_desc) ||
                 !upper_desc.creator) {
@@ -656,6 +664,25 @@ private:
         fd->cFileName[MAX_PATH - 1] = L'\0';
     }
 
+    static NTSTATUS errno_to_ntstatus(int err) {
+        switch (err) {
+        case 0:       return STATUS_SUCCESS;
+        case ENOENT:  return STATUS_OBJECT_NAME_NOT_FOUND;
+        case EEXIST:  return STATUS_OBJECT_NAME_COLLISION;
+        case EACCES:
+        case EPERM:   return STATUS_ACCESS_DENIED;
+        case EROFS:   return STATUS_MEDIA_WRITE_PROTECTED;
+        case ENOSPC:  return STATUS_DISK_FULL;
+        case EINVAL:  return STATUS_INVALID_PARAMETER;
+        case ENOTSUP:
+#if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
+        case EOPNOTSUPP:
+#endif
+                      return STATUS_NOT_SUPPORTED;
+        default:      return STATUS_UNSUCCESSFUL;
+        }
+    }
+
     static bool want_write(ACCESS_MASK desired_access) {
         return (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
     }
@@ -823,9 +850,29 @@ private:
                     self->meta_cache_.invalidate(ctx->rel_path);
                 if (overwrite && layer == Layer::Upper) {
                     // 截断（overwrite 语义）
-                    HANDLE h = (HANDLE)fh;
-                    SetFilePointer(h, 0, nullptr, FILE_BEGIN);
-                    SetEndOfFile(h);
+                    if (self->upper_is_ntfs_) {
+                        HANDLE h = (HANDLE)fh;
+                        SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+                        SetEndOfFile(h);
+                    } else {
+                        Backend *upper_bk = self->ovl_->upper_backend();
+                        int trc = upper_bk->truncate(ctx->rel_path, 0);
+                        if (trc == ENOTSUP) {
+                            upper_bk->close(fh);
+                            fh = nullptr;
+                            upper_bk->unlink(ctx->rel_path);
+                            uint32_t attrs = FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL;
+                            int crc = upper_bk->create(ctx->rel_path, attrs, &fh);
+                            if (crc != 0) {
+                                delete ctx;
+                                return errno_to_ntstatus(crc);
+                            }
+                        } else if (trc != 0) {
+                            upper_bk->close(fh);
+                            delete ctx;
+                            return errno_to_ntstatus(trc);
+                        }
+                    }
                     content_mutated = true;
                 }
             }
@@ -1008,12 +1055,20 @@ private:
         Backend *bk = self->ovl_->upper_backend();
         uint64_t write_offset = (Offset < 0) ? 0ULL : (uint64_t)Offset;
         if (fi->WriteToEndOfFile || Offset < 0) {
-            LARGE_INTEGER fsz{};
-            if (!GetFileSizeEx((HANDLE)fh, &fsz)) {
-                if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
-                return STATUS_UNSUCCESSFUL;
+            if (self->upper_is_ntfs_) {
+                LARGE_INTEGER fsz{};
+                if (!GetFileSizeEx((HANDLE)fh, &fsz)) {
+                    if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
+                    return STATUS_UNSUCCESSFUL;
+                }
+                write_offset = (uint64_t)fsz.QuadPart;
+            } else {
+                FileStat st{};
+                if (bk->stat(rel, &st) == 0)
+                    write_offset = st.file_size;
+                else
+                    write_offset = 0;
             }
-            write_offset = (uint64_t)fsz.QuadPart;
         }
         size_t written = 0;
         int rc = bk->write(fh, Buffer, NumberOfBytesToWrite,
@@ -1027,9 +1082,15 @@ private:
     }
 
     static NTSTATUS cb_flush(LPCWSTR, PDOKAN_FILE_INFO fi) {
+        DokanFrontend *self = self_from(fi);
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!ctx || !ctx->fh || ctx->layer != Layer::Upper)
             return STATUS_SUCCESS;
+        if (self && !self->upper_is_ntfs_) {
+            if (!self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
+            int frc = self->ovl_->upper_backend()->flush(ctx->fh);
+            return frc == 0 ? STATUS_SUCCESS : errno_to_ntstatus(frc);
+        }
         if (!FlushFileBuffers((HANDLE)ctx->fh))
             return STATUS_UNSUCCESSFUL;
         return STATUS_SUCCESS;
@@ -1212,6 +1273,16 @@ private:
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!ctx || !ctx->fh || ctx->layer != Layer::Upper)
             return STATUS_ACCESS_DENIED;
+        std::wstring rel = !ctx->rel_path.empty() ? ctx->rel_path : rel_path(FileName);
+        if (!self->upper_is_ntfs_) {
+            if (Length < 0) return STATUS_INVALID_PARAMETER;
+            int trc = self->ovl_->upper_backend()->truncate(rel, static_cast<uint64_t>(Length));
+            if (trc != 0 && trc != ENOTSUP)
+                return errno_to_ntstatus(trc);
+            ctx->modified = true;
+            self->notify_change(ViewChangeKind::Path, rel);
+            return STATUS_SUCCESS;
+        }
         LARGE_INTEGER li;
         li.QuadPart = Length;
         if (!SetFilePointerEx((HANDLE)ctx->fh, li, nullptr, FILE_BEGIN))
@@ -1219,7 +1290,7 @@ private:
         if (!SetEndOfFile((HANDLE)ctx->fh))
             return STATUS_UNSUCCESSFUL;
         ctx->modified = true;
-        self->notify_change(ViewChangeKind::Path, rel_path(FileName));
+        self->notify_change(ViewChangeKind::Path, rel);
         return STATUS_SUCCESS;
     }
 
@@ -1229,6 +1300,8 @@ private:
         DokanFrontend *self = self_from(fi);
         if (!self || !self->ovl_) return STATUS_INVALID_DEVICE_REQUEST;
         if (self->read_only_) return STATUS_MEDIA_WRITE_PROTECTED;
+        if (!self->upper_is_ntfs_)
+            return STATUS_SUCCESS;
         std::wstring rel = rel_path(FileName);
         Backend *bk = self->ovl_->upper_backend();
         if (!bk->exists(rel)) return STATUS_ACCESS_DENIED;
@@ -1502,6 +1575,7 @@ private:
     std::shared_ptr<ViewMutationDispatcher> mutation_dispatcher_;
     bool mounted_ = false;
     bool read_only_ = false;
+    bool upper_is_ntfs_ = false;
     std::wstring active_mount_point_;
     std::string error_;
     FrontendConfig config_;

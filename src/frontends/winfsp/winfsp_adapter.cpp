@@ -28,6 +28,7 @@
 #include "vfsbridge/vfsbridge.h"
 #include "runtime/mount_plan/format_probe.h"
 #include <strsafe.h>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -99,6 +100,32 @@ static uint64_t read_winfsp_env_u64(const wchar_t *name, uint64_t fallback, uint
 /// Convert GetLastError() to NTSTATUS
 static inline NTSTATUS ntstatus_from_win32(DWORD err) {
     return FspNtStatusFromWin32(err);
+}
+
+#ifndef STATUS_DISK_FULL
+#define STATUS_DISK_FULL ((NTSTATUS)0xC000007FL)
+#endif
+#ifndef STATUS_NOT_SUPPORTED
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL)
+#endif
+
+static inline NTSTATUS errno_to_ntstatus(int err) {
+    switch (err) {
+    case 0:       return STATUS_SUCCESS;
+    case ENOENT:  return STATUS_OBJECT_NAME_NOT_FOUND;
+    case EEXIST:  return STATUS_OBJECT_NAME_COLLISION;
+    case EACCES:
+    case EPERM:   return STATUS_ACCESS_DENIED;
+    case EROFS:   return STATUS_MEDIA_WRITE_PROTECTED;
+    case ENOSPC:  return STATUS_DISK_FULL;
+    case EINVAL:  return STATUS_INVALID_PARAMETER;
+    case ENOTSUP:
+#if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
+    case EOPNOTSUPP:
+#endif
+                  return STATUS_NOT_SUPPORTED;
+    default:      return STATUS_UNSUCCESSFUL;
+    }
 }
 
 /// Get OverlayFs from FSP_FILE_SYSTEM
@@ -537,17 +564,22 @@ static NTSTATUS CbOverwrite(FSP_FILE_SYSTEM *fs,
 
     if (!upper_is_ntfs(fs)) {
         OverlayFs *ovl = get_overlay(fs);
-        if (fc->handle) {
-            ovl->close(fc->handle, Layer::Upper);
-            fc->handle = nullptr;
+        int trc = ovl->upper_backend()->truncate(fc->path, 0);
+        if (trc == ENOTSUP) {
+            if (fc->handle) {
+                ovl->close(fc->handle, Layer::Upper);
+                fc->handle = nullptr;
+            }
+            ovl->upper_backend()->unlink(fc->path);
+            FileHandle new_h = nullptr;
+            int rc = ovl->upper_backend()->create(
+                fc->path, file_attributes ? file_attributes : FILE_ATTRIBUTE_ARCHIVE, &new_h);
+            if (rc != 0)
+                return errno_to_ntstatus(rc);
+            fc->handle = new_h;
+        } else if (trc != 0) {
+            return errno_to_ntstatus(trc);
         }
-        ovl->upper_backend()->unlink(fc->path);
-        FileHandle new_h = nullptr;
-        int rc = ovl->upper_backend()->create(
-            fc->path, file_attributes ? file_attributes : FILE_ATTRIBUTE_ARCHIVE, &new_h);
-        if (rc != 0)
-            return STATUS_ACCESS_DENIED;
-        fc->handle = new_h;
         FileStat st{};
         if (ovl->upper_backend()->stat(fc->path, &st) == 0)
             stat_to_file_info(st, file_info);
@@ -769,11 +801,17 @@ static NTSTATUS CbFlush(FSP_FILE_SYSTEM *fs,
                         FSP_FSCTL_FILE_INFO *file_info)
 {
     OverlayFileContext *fc = (OverlayFileContext *)file_context;
-    if (!fc->handle) return STATUS_SUCCESS;
+    if (!fc || !fc->handle) return STATUS_SUCCESS;
 
-    // Lower layer (DwarfsBackend) or non-NTFS backend: skip Win32 FlushFileBuffers.
-    if (fc->layer != Layer::Upper || !upper_is_ntfs(fs))
+    // Lower layer (DwarfsBackend): skip flush.
+    if (fc->layer != Layer::Upper)
         return STATUS_SUCCESS;
+
+    if (!upper_is_ntfs(fs)) {
+        OverlayFs *ovl = get_overlay(fs);
+        int frc = ovl->upper_backend()->flush(fc->handle);
+        return frc == 0 ? STATUS_SUCCESS : errno_to_ntstatus(frc);
+    }
 
     if (!FlushFileBuffers((HANDLE)fc->handle))
         return ntstatus_from_win32(GetLastError());
@@ -882,6 +920,13 @@ static NTSTATUS CbSetFileSize(FSP_FILE_SYSTEM *fs,
 
     if (!upper_is_ntfs(fs)) {
         OverlayFs *ovl = get_overlay(fs);
+        if (!set_allocation_size) {
+            int trc = ovl->upper_backend()->truncate(fc->path, new_size);
+            if (trc != 0 && trc != ENOTSUP)
+                return errno_to_ntstatus(trc);
+            fc->modified = true;
+            notify_view(fs, ViewChangeKind::Path, fc->path);
+        }
         FileStat st{};
         if (ovl->upper_backend()->stat(fc->path, &st) == 0)
             stat_to_file_info(st, file_info);
