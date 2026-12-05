@@ -24,6 +24,7 @@
 #endif
 
 #include "winfsp_adapter.h"
+#include "frontends/common/null_readonly_upper_backend.h"
 #include "vfsbridge/vfsbridge.h"
 #include "runtime/mount_plan/format_probe.h"
 #include <strsafe.h>
@@ -1243,32 +1244,6 @@ NTSTATUS OverlayFsCreate(
         upper_path, "ntfs", lower_paths, mount_point, volume_prefix, out_filesystem);
 }
 
-/// WinFsp 只读挂载专用空 upper 后端：零磁盘 IO，查询返回 ENOENT，写操作返回 EROFS。
-class WinFspNullReadOnlyUpperBackend final : public Backend {
-public:
-    int stat(const std::wstring &, FileStat *) override { return ENOENT; }
-    int open(const std::wstring &, FileHandle *, bool) override { return ENOENT; }
-    int create(const std::wstring &, uint32_t, FileHandle *) override { return EROFS; }
-    int read(FileHandle, void *, size_t, uint64_t, size_t *) override { return EBADF; }
-    int write(FileHandle, const void *, size_t, uint64_t, size_t *) override { return EROFS; }
-    int close(FileHandle) override { return 0; }
-    int readdir(const std::wstring &, std::vector<DirEntry> *) override { return ENOENT; }
-    int mkdir(const std::wstring &) override { return EROFS; }
-    int unlink(const std::wstring &) override { return EROFS; }
-    int rmdir(const std::wstring &) override { return EROFS; }
-    int rename(const std::wstring &, const std::wstring &) override { return EROFS; }
-    bool is_readonly() const override { return true; }
-    std::wstring base_path() const override { return L""; }
-    int create_sparse(const std::wstring &, uint64_t, uint32_t, FileHandle *) override { return EROFS; }
-    int query_block(const std::wstring &, uint64_t, bool *written) override {
-        if (written) *written = false;
-        return ENOENT;
-    }
-    int mark_block(const std::wstring &, uint64_t) override { return EROFS; }
-    int snapshot(const std::wstring &, const std::wstring &) override { return EROFS; }
-    int rollback(const std::wstring &, const std::wstring &) override { return EROFS; }
-};
-
 NTSTATUS OverlayFsCreateWithUpperBackend(
     const std::wstring &upper_path,
     const std::string &upper_backend_name,
@@ -1326,7 +1301,7 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     //   Dwarfs: 由 dwarfs-backend.dll 插件注册（GPL）
     std::unique_ptr<Backend> upper;
     if (read_only) {
-        upper = std::make_unique<WinFspNullReadOnlyUpperBackend>();
+        upper = std::make_unique<plyfs::frontends::NullReadOnlyUpperBackend>();
     } else {
         upper = vfsbridge_create_backend_by_name(effective_upper, upper_path);
         if (!upper)
