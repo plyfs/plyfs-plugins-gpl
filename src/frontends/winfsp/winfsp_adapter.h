@@ -35,6 +35,7 @@ struct OverlayFileContext {
     bool       modified = false;
     bool       deleted = false;
     bool       opened_for_write = false;
+    bool       is_sparse_cow = false;  // 上层稀疏 COW 文件标记（避免每次 CbRead/CbWrite 探测 .cowmap）
     FileStat   cached_stat{};      // Lower 不可变元数据缓存（CbGetFileInfo 零锁快路径）
     bool       has_cached_stat = false;
     std::atomic<bool> handle_opened{false};

@@ -36,6 +36,16 @@ public:
     explicit OverlayMetaCache(size_t capacity = kDefaultCapacity)
         : cache_(capacity) {}
 
+    static inline wchar_t fast_towlower(wchar_t c) noexcept {
+        if (c >= L'A' && c <= L'Z') {
+            return static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        if (c < 128) {
+            return c;
+        }
+        return static_cast<wchar_t>(towlower(c));
+    }
+
     static std::wstring normalize_key(const std::wstring &rel) {
         std::wstring k;
         k.reserve(rel.size());
@@ -45,7 +55,7 @@ public:
         for (size_t i = start; i < rel.size(); ++i) {
             wchar_t c = rel[i];
             if (c == L'/') c = L'\\';
-            else c = static_cast<wchar_t>(towlower(c));
+            else c = fast_towlower(c);
             k.push_back(c);
         }
         while (!k.empty() && k.back() == L'\\')
@@ -72,8 +82,9 @@ public:
                          int lower_index) {
         if (cache_.capacity() == 0) return;
         const std::wstring parent_key = normalize_key(parent_rel);
-        const uint64_t now = Cache::monotonic_ms();
-        std::lock_guard<std::mutex> lk(mu_);
+        // 锁外构造归一化 key 与 OverlayCachedMeta，缩短 mu_ 临界区持有时间
+        std::vector<std::pair<std::wstring, OverlayCachedMeta>> staged;
+        staged.reserve(entries.size());
         for (const auto &e : entries) {
             if (e.name.empty() || e.name == L"." || e.name == L"..")
                 continue;
@@ -84,7 +95,7 @@ public:
                 key.push_back(L'\\');
             }
             for (wchar_t c : e.name) {
-                key.push_back(static_cast<wchar_t>(towlower(c)));
+                key.push_back(fast_towlower(c));
             }
             OverlayCachedMeta m;
             m.layer = Layer::Lower;
@@ -97,7 +108,13 @@ public:
             m.stat.attributes = e.attributes;
             m.stat.is_directory = (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             m.canonical_name = e.name;
-            cache_.put(key, std::move(m), now);
+            staged.emplace_back(std::move(key), std::move(m));
+        }
+
+        const uint64_t now = Cache::monotonic_ms();
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto &kv : staged) {
+            cache_.put(kv.first, std::move(kv.second), now);
         }
         // Only mark parent complete when entries comfortably fit inside cache capacity.
         if (entries.size() <= cache_.capacity() / 2) {
@@ -119,29 +136,47 @@ public:
                                const std::wstring &rel,
                                int *out_lower_index,
                                std::wstring *out_canonical_name = nullptr) {
-        OverlayCachedMeta cm;
-        if (get(rel, &cm)) {
-            if (out_lower_index) *out_lower_index = cm.lower_index;
-            if (out_canonical_name) *out_canonical_name = cm.canonical_name;
-            LookupResult r;
-            r.layer = cm.layer;
-            r.stat = cm.stat;
-            return r;
+        const bool use_cache = (cache_.capacity() > 0);
+        std::wstring key;
+        if (use_cache) {
+            key = normalize_key(rel);
+            OverlayCachedMeta cm;
+            bool hit = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                hit = cache_.get(key, &cm);
+            }
+            if (hit) {
+                if (out_lower_index) *out_lower_index = cm.lower_index;
+                if (out_canonical_name) *out_canonical_name = cm.canonical_name;
+                LookupResult r;
+                r.layer = cm.layer;
+                r.stat = cm.stat;
+                r.lower_index = cm.lower_index;
+                return r;
+            }
         }
         LookupResult r = ovl ? ovl->lookup(rel) : LookupResult{};
         int li = -1;
         if (r.layer == Layer::Lower && ovl) {
-            li = (ovl->lowers().size() == 1) ? 0 : ovl->visible_lower_index(rel);
-            OverlayCachedMeta m;
-            m.layer = Layer::Lower;
-            m.lower_index = li;
-            m.stat = r.stat;
-            put(rel, m);
-        } else if (read_only && r.layer == Layer::NotFound) {
+            li = (r.lower_index >= 0)
+                     ? r.lower_index
+                     : ((ovl->lowers().size() == 1) ? 0 : ovl->visible_lower_index(rel));
+            r.lower_index = li;
+            if (use_cache) {
+                OverlayCachedMeta m;
+                m.layer = Layer::Lower;
+                m.lower_index = li;
+                m.stat = r.stat;
+                std::lock_guard<std::mutex> lk(mu_);
+                cache_.put(key, std::move(m));
+            }
+        } else if (read_only && r.layer == Layer::NotFound && use_cache) {
             OverlayCachedMeta m;
             m.layer = Layer::NotFound;
             m.lower_index = -1;
-            put(rel, m);
+            std::lock_guard<std::mutex> lk(mu_);
+            cache_.put(key, std::move(m));
         }
         if (out_lower_index) *out_lower_index = li;
         if (out_canonical_name) out_canonical_name->clear();

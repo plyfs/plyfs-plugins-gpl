@@ -160,6 +160,9 @@ struct DokanFileCtx {
     bool has_cached_stat = false;
     bool modified = false;
     bool deleted = false;
+    bool cleaned_up = false;
+    std::atomic<bool> handle_ready{false};
+    std::mutex handle_mu;
 };
 
 // ------------------------------------------------------------------
@@ -505,10 +508,10 @@ private:
     }
 
     static std::wstring rel_path(LPCWSTR file_name) {
-        std::wstring p = file_name ? file_name : L"";
-        // Dokan 路径以 \ 开头（相对卷根）
-        if (!p.empty() && p[0] == L'\\') p = p.substr(1);
-        return p;
+        if (!file_name || !*file_name) return {};
+        // Dokan 路径以 \ 开头（相对卷根），直接跳过首字符避免二次构造拷贝
+        if (file_name[0] == L'\\') return std::wstring(file_name + 1);
+        return std::wstring(file_name);
     }
 
     static void stat_to_finfo(const FileStat &st, BY_HANDLE_FILE_INFORMATION *fi) {
@@ -755,6 +758,7 @@ private:
         ctx->layer = layer;
         ctx->lower_index = lower_index;
         ctx->modified = content_mutated;
+        ctx->handle_ready.store(fh != nullptr && bk != nullptr, std::memory_order_release);
         fi->Context = (ULONG64)ctx;
         if (changed)
             self->notify_change(ViewChangeKind::Path, ctx->rel_path);
@@ -797,14 +801,19 @@ private:
         }
         // 仅对可写上层、目录或已标记删除的句柄在 cb_cleanup 立即关闭；
         // 不可变 Lower 只读文件句柄保留至 cb_close，避免 CloseHandle 后 PagingIo 反复重开/stat。
-        if (ctx && ctx->fh && self && self->ovl_) {
-            const bool keep_readonly_lower =
-                (ctx->layer == Layer::Lower) && !ctx->is_dir &&
-                !ctx->deleted && !fi->DeletePending;
-            if (!keep_readonly_lower) {
-                self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
-                ctx->fh = nullptr;
-                ctx->bk = nullptr;
+        if (ctx && self && self->ovl_) {
+            std::lock_guard<std::mutex> hlk(ctx->handle_mu);
+            ctx->cleaned_up = true;
+            if (ctx->fh) {
+                const bool keep_readonly_lower =
+                    (ctx->layer == Layer::Lower) && !ctx->is_dir &&
+                    !ctx->deleted && !fi->DeletePending;
+                if (!keep_readonly_lower) {
+                    ctx->handle_ready.store(false, std::memory_order_release);
+                    self->ovl_->close_at(ctx->fh, ctx->layer, ctx->lower_index);
+                    ctx->fh = nullptr;
+                    ctx->bk = nullptr;
+                }
             }
         }
     }
@@ -831,8 +840,8 @@ private:
         auto *ctx = (DokanFileCtx *)fi->Context;
         if (!ctx)
             return STATUS_INVALID_DEVICE_REQUEST;
-        // 热路径：零字符串拷贝、零查表直接调用后端 read（稀疏 COW 走 OverlayFs 合并读）
-        if (ctx->fh && ctx->bk) {
+        // 热路径：零锁、零字符串拷贝、零查表直接调用后端 read（稀疏 COW 走 OverlayFs 合并读）
+        if (ctx->handle_ready.load(std::memory_order_acquire) && ctx->fh && ctx->bk) {
             DokanFrontend *self = self_from(fi);
             if (self) {
                 self->touch_io();
@@ -854,34 +863,56 @@ private:
             return STATUS_INVALID_DEVICE_REQUEST;
         self->touch_io();
         const std::wstring &rel = !ctx->rel_path.empty() ? ctx->rel_path : rel_path(FileName);
-        FileHandle fh = ctx->fh;
+
+        // 延迟打开持久化：未 cleanup 且未删的句柄在首次 cb_read 时持久化到 ctx->fh，
+        // 避免后续读反复 open/close；已 cleanup 的上层句柄仍走临时打开以防泄漏。
+        FileHandle fh = nullptr;
+        Backend *bk = nullptr;
         Layer layer = ctx->layer;
         int lower_index = ctx->lower_index;
-        bool temp_open = false;
         bool is_sparse = ctx->is_sparse_cow;
-        Backend *bk = ctx->bk;
-        if (!fh) {
-            if (layer == Layer::Lower && lower_index >= 0) {
-                bk = self->ovl_->backend_of(Layer::Lower, lower_index);
-                if (!bk || bk->open(rel, &fh, false) != 0)
-                    return STATUS_OBJECT_NAME_NOT_FOUND;
-                is_sparse = false;
+        bool temp_open = false;
+        {
+            std::lock_guard<std::mutex> hlk(ctx->handle_mu);
+            if (ctx->fh && ctx->bk) {
+                fh = ctx->fh;
+                bk = ctx->bk;
+                layer = ctx->layer;
+                lower_index = ctx->lower_index;
+                is_sparse = ctx->is_sparse_cow;
             } else {
-                if (self->ovl_->open_ex(rel, false, &fh, &layer, &lower_index) != 0)
-                    return STATUS_OBJECT_NAME_NOT_FOUND;
-                bk = self->ovl_->backend_of(layer, lower_index);
-                is_sparse = false;
-                if (layer == Layer::Upper) {
-                    bool dummy = false;
-                    is_sparse = (self->ovl_->upper_backend()->query_block(rel, 0, &dummy) == 0);
+                const bool can_persist =
+                    !ctx->cleaned_up && !ctx->deleted && !fi->DeletePending;
+                if (layer == Layer::Lower && lower_index >= 0) {
+                    bk = self->ovl_->backend_of(Layer::Lower, lower_index);
+                    if (!bk || bk->open(rel, &fh, false) != 0)
+                        return STATUS_OBJECT_NAME_NOT_FOUND;
+                    is_sparse = false;
+                } else {
+                    if (self->ovl_->open_ex(rel, false, &fh, &layer, &lower_index) != 0)
+                        return STATUS_OBJECT_NAME_NOT_FOUND;
+                    bk = self->ovl_->backend_of(layer, lower_index);
+                    is_sparse = false;
+                    if (layer == Layer::Upper) {
+                        bool dummy = false;
+                        is_sparse = (self->ovl_->upper_backend()->query_block(rel, 0, &dummy) == 0);
+                    }
+                }
+                if (bk && (can_persist || (layer == Layer::Lower && !ctx->is_dir && !ctx->deleted && !fi->DeletePending))) {
+                    ctx->fh = fh;
+                    ctx->bk = bk;
+                    ctx->layer = layer;
+                    ctx->lower_index = lower_index;
+                    ctx->is_sparse_cow = is_sparse;
+                    ctx->handle_ready.store(true, std::memory_order_release);
+                    temp_open = false;
+                } else {
+                    temp_open = true;
                 }
             }
-            temp_open = true;
-        } else if (!bk) {
-            bk = self->ovl_->backend_of(layer, lower_index);
         }
         if (!bk) {
-            if (temp_open) self->ovl_->close_at(fh, layer, lower_index);
+            if (temp_open && fh) self->ovl_->close_at(fh, layer, lower_index);
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         size_t rd = 0;

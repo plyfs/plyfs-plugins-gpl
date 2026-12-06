@@ -121,6 +121,11 @@ static NTSTATUS ensure_handle_open_for_read(OverlayFs *ovl, OverlayFileContext *
             return (rc == ENOENT) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_ACCESS_DENIED;
         fc->layer = out_layer;
         fc->lower_index = li;
+        fc->is_sparse_cow = false;
+        if (out_layer == Layer::Upper && ovl->upper_backend()) {
+            bool dummy_blk = false;
+            fc->is_sparse_cow = (ovl->upper_backend()->query_block(fc->path, 0, &dummy_blk) == 0);
+        }
     }
     fc->handle = h;
     fc->handle_opened.store(true, std::memory_order_release);
@@ -602,6 +607,11 @@ static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
     fc->layer  = out_layer;
     fc->lower_index = lower_index;   // SL-9：记住这一层，读/关都回到同一后端
     fc->opened_for_write = (for_write && out_layer == Layer::Upper);
+    fc->is_sparse_cow = false;
+    if (out_layer == Layer::Upper && ovl->upper_backend()) {
+        bool dummy_blk = false;
+        fc->is_sparse_cow = (ovl->upper_backend()->query_block(rel, 0, &dummy_blk) == 0);
+    }
     fc->handle_opened.store(h != nullptr, std::memory_order_release);
 
     FileStat st{};
@@ -769,13 +779,16 @@ static NTSTATUS CbRead(FSP_FILE_SYSTEM *fs,
     if (!NT_SUCCESS(open_st))
         return open_st;
 
-    // Route read through OverlayFs first for sparse COW upper files; fall back to Backend.
+    // Route read through OverlayFs only for sparse COW upper files; call Backend directly otherwise.
     size_t bytes_read = 0;
-    int rc = ENOTSUP;
-    if (fc->layer == Layer::Upper) {
+    int rc = 0;
+    if (fc->layer == Layer::Upper && fc->is_sparse_cow) {
         rc = ovl->read(fc->handle, buffer, length, offset, &bytes_read);
-    }
-    if (rc == ENOTSUP) {
+        if (rc == ENOTSUP) {
+            Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
+            rc = bk ? bk->read(fc->handle, buffer, length, offset, &bytes_read) : EIO;
+        }
+    } else {
         Backend *bk = ovl->backend_of(fc->layer, fc->lower_index);
         rc = bk ? bk->read(fc->handle, buffer, length, offset, &bytes_read) : EIO;
     }
@@ -804,15 +817,7 @@ static NTSTATUS CbWrite(FSP_FILE_SYSTEM *fs,
         return STATUS_ACCESS_DENIED;
     }
 
-    bool is_sparse_cow = false;
-    {
-        OverlayFs *ovl_chk = get_overlay(fs);
-        bool dummy_blk = false;
-        if (ovl_chk && ovl_chk->upper_backend() &&
-            ovl_chk->upper_backend()->query_block(fc->path, 0, &dummy_blk) == 0) {
-            is_sparse_cow = true;
-        }
-    }
+    const bool is_sparse_cow = fc->is_sparse_cow;
 
     if (!upper_is_ntfs(fs) || is_sparse_cow) {
         OverlayFs *ovl = get_overlay(fs);
@@ -1214,6 +1219,7 @@ static NTSTATUS CbReadDirectory(FSP_FILE_SYSTEM *fs,
     //   marker 非空        → 从 marker（上次返回的最后一个条目名）之后继续
     if (marker == nullptr || marker[0] == L'\0') {
         std::wstring rel = fc->path;
+        fc->readdir_cache.clear();
         int rc = ovl->readdir(rel, &fc->readdir_cache);
         trace_directory_callback("readdir-result", rel, rc,
             static_cast<unsigned long>(rc == 0 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL));
@@ -1223,9 +1229,43 @@ static NTSTATUS CbReadDirectory(FSP_FILE_SYSTEM *fs,
         if (fs_ctx && fs_ctx->read_only && ovl->lowers().size() == 1) {
             fs_ctx->meta_cache.put_dir_entries(rel, fc->readdir_cache, 0);
         }
-        // 按名称排序（大小写不敏感）
+        // WinFsp 非根目录必须返回 "." 与 ".." 条目，否则空子目录在 FindFirstFileW("*")
+        // 下会收到 STATUS_NO_SUCH_FILE / ERROR_FILE_NOT_FOUND。
+        if (!rel.empty()) {
+            bool has_dot = false;
+            bool has_dotdot = false;
+            for (const auto &e : fc->readdir_cache) {
+                if (e.name == L".") has_dot = true;
+                else if (e.name == L"..") has_dotdot = true;
+            }
+            if (!has_dot || !has_dotdot) {
+                FileStat dir_st{};
+                if (fc->has_cached_stat) {
+                    dir_st = fc->cached_stat;
+                } else {
+                    LookupResult lr = cached_lookup_fs(fs, rel);
+                    dir_st = lr.stat;
+                }
+                auto make_dot = [&](const wchar_t *dot_name) {
+                    DirEntry de{};
+                    de.name = dot_name;
+                    de.attributes = dir_st.attributes | FILE_ATTRIBUTE_DIRECTORY;
+                    de.file_size = 0;
+                    de.creation_time = dir_st.creation_time;
+                    de.last_access_time = dir_st.last_access_time;
+                    de.last_write_time = dir_st.last_write_time;
+                    return de;
+                };
+                if (!has_dot) fc->readdir_cache.push_back(make_dot(L"."));
+                if (!has_dotdot) fc->readdir_cache.push_back(make_dot(L".."));
+            }
+        }
+        // 按名称排序（"."、".." 排在最前，其余大小写不敏感）
         std::sort(fc->readdir_cache.begin(), fc->readdir_cache.end(),
             [](const DirEntry &a, const DirEntry &b) {
+                const int ra = (a.name == L".") ? 0 : ((a.name == L"..") ? 1 : 2);
+                const int rb = (b.name == L".") ? 0 : ((b.name == L"..") ? 1 : 2);
+                if (ra != rb) return ra < rb;
                 return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
             });
         fc->readdir_index = 0;
@@ -1644,8 +1684,10 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     vp.SectorsPerAllocationUnit = 1;
     vp.VolumeCreationTime       = ((PLARGE_INTEGER)&creation_time)->QuadPart;
     vp.VolumeSerialNumber       = 0;
-    vp.FileInfoTimeout          = 1000;
-    vp.DirInfoTimeout           = 1000;   // 目录信息缓存（重复枚举命中内核缓存）
+    const UINT32 meta_timeout_ms = static_cast<UINT32>(read_overlay_env_u64(
+        L"PLYFS_WINFSP_META_TIMEOUT_MS", read_only ? 30000ULL : 1000ULL, 3600000ULL));
+    vp.FileInfoTimeout          = meta_timeout_ms;
+    vp.DirInfoTimeout           = meta_timeout_ms;   // 目录与元数据内核缓存（只读卷默认 30s，读写卷默认 1s）
     vp.CaseSensitiveSearch      = 0;
     vp.CasePreservedNames       = 1;
     vp.UnicodeOnDisk            = 1;
