@@ -25,6 +25,7 @@
 #include "unionfs/overlay_view_source.h"
 #include "vfsbridge/backend.h"
 #include "frontends/common/null_readonly_upper_backend.h"
+#include "frontends/common/overlay_meta_cache.h"
 #include "dokany_unmount_guard.h"
 #include <windows.h>
 #include "dokan.h"
@@ -142,133 +143,7 @@ private:
     }
 };
 
-// ------------------------------------------------------------------
-// 实例级有界 LRU 元数据缓存（仅缓存不可变 Lower 层；只读模式兼缓存负查找）
-// ------------------------------------------------------------------
-struct DokanCachedMeta {
-    Layer layer = Layer::NotFound;
-    int lower_index = -1;
-    FileStat stat{};
-    std::wstring canonical_name;
-};
-
-class DokanMetaCache {
-public:
-    static constexpr size_t kDefaultCapacity = 65536;
-
-    explicit DokanMetaCache(size_t capacity = kDefaultCapacity)
-        : capacity_(capacity) {}
-
-    static std::wstring normalize_key(const std::wstring &rel) {
-        std::wstring k;
-        k.reserve(rel.size());
-        size_t start = 0;
-        while (start < rel.size() && (rel[start] == L'\\' || rel[start] == L'/'))
-            ++start;
-        for (size_t i = start; i < rel.size(); ++i) {
-            wchar_t c = rel[i];
-            if (c == L'/') c = L'\\';
-            else c = static_cast<wchar_t>(towlower(c));
-            k.push_back(c);
-        }
-        while (!k.empty() && k.back() == L'\\')
-            k.pop_back();
-        return k;
-    }
-
-    bool get(const std::wstring &rel, DokanCachedMeta *out) {
-        if (!out || capacity_ == 0) return false;
-        const std::wstring key = normalize_key(rel);
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = map_.find(key);
-        if (it == map_.end()) return false;
-        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
-        *out = it->second.meta;
-        return true;
-    }
-
-    void put(const std::wstring &rel, const DokanCachedMeta &meta) {
-        if (capacity_ == 0) return;
-        const std::wstring key = normalize_key(rel);
-        std::lock_guard<std::mutex> lk(mu_);
-        put_locked(key, meta);
-    }
-
-    void put_dir_entries(const std::wstring &parent_rel,
-                         const std::vector<DirEntry> &entries,
-                         int lower_index) {
-        if (capacity_ == 0 || entries.empty()) return;
-        const std::wstring parent_key = normalize_key(parent_rel);
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const auto &e : entries) {
-            if (e.name.empty() || e.name == L"." || e.name == L"..")
-                continue;
-            std::wstring key;
-            key.reserve(parent_key.size() + 1 + e.name.size());
-            if (!parent_key.empty()) {
-                key.append(parent_key);
-                key.push_back(L'\\');
-            }
-            for (wchar_t c : e.name) {
-                key.push_back(static_cast<wchar_t>(towlower(c)));
-            }
-            DokanCachedMeta m;
-            m.layer = Layer::Lower;
-            m.lower_index = lower_index;
-            m.stat.file_size = e.file_size;
-            m.stat.alloc_size = (e.file_size + 4095ULL) & ~4095ULL;
-            m.stat.creation_time = e.creation_time;
-            m.stat.last_access_time = e.last_access_time;
-            m.stat.last_write_time = e.last_write_time;
-            m.stat.attributes = e.attributes;
-            m.stat.is_directory = (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            m.canonical_name = e.name;
-            put_locked(key, m);
-        }
-    }
-
-    void invalidate(const std::wstring &rel) {
-        const std::wstring key = normalize_key(rel);
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = map_.find(key);
-        if (it == map_.end()) return;
-        lru_.erase(it->second.lru_it);
-        map_.erase(it);
-    }
-
-    void clear() {
-        std::lock_guard<std::mutex> lk(mu_);
-        map_.clear();
-        lru_.clear();
-    }
-
-private:
-    struct Entry {
-        DokanCachedMeta meta;
-        std::list<std::wstring>::iterator lru_it;
-    };
-
-    void put_locked(const std::wstring &key, const DokanCachedMeta &meta) {
-        auto it = map_.find(key);
-        if (it != map_.end()) {
-            it->second.meta = meta;
-            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
-            return;
-        }
-        lru_.push_front(key);
-        map_.emplace(key, Entry{meta, lru_.begin()});
-        while (map_.size() > capacity_ && !lru_.empty()) {
-            const std::wstring victim = lru_.back();
-            lru_.pop_back();
-            map_.erase(victim);
-        }
-    }
-
-    std::mutex mu_;
-    std::unordered_map<std::wstring, Entry> map_;
-    std::list<std::wstring> lru_;
-    size_t capacity_ = kDefaultCapacity;
-};
+// (共享元数据缓存由 frontends/common/overlay_meta_cache.h 提供)
 
 // ------------------------------------------------------------------
 // 文件上下文（存于 DOKAN_FILE_INFO.Context）
@@ -354,22 +229,7 @@ public:
                 return 1;
             }
         }
-        BackendCacheHints cache_hints;
-        cache_hints.prefer_zero_data_cache = false;
-        cache_hints.has_data_cache_mb = true;
-        cache_hints.data_cache_mb = 256;
-        cache_hints.has_idle_ttl_sec = true;
-        cache_hints.idle_ttl_sec = 180;
-        if (wchar_t buf[64]{}; GetEnvironmentVariableW(
-                L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", buf, 64) > 0) {
-            unsigned long long v = wcstoull(buf, nullptr, 10);
-            cache_hints.data_cache_mb = static_cast<size_t>(v > 2048ULL ? 2048ULL : v);
-        }
-        if (wchar_t buf[64]{}; GetEnvironmentVariableW(
-                L"PLYFS_CACHE_IDLE_TTL_SEC", buf, 64) > 0) {
-            unsigned long long v = wcstoull(buf, nullptr, 10);
-            cache_hints.idle_ttl_sec = v > 86400ULL ? 86400ULL : v;
-        }
+        const BackendCacheHints cache_hints = load_overlay_backend_cache_hints();
         idle_ttl_sec_ = cache_hints.idle_ttl_sec;
         std::vector<std::unique_ptr<Backend>> lowers;
         for (const auto &lp : lower_paths) {
@@ -719,33 +579,8 @@ private:
 
     LookupResult cached_lookup(const std::wstring &rel, int *out_lower_index,
                                std::wstring *out_canonical_name = nullptr) {
-        DokanCachedMeta cm;
-        if (meta_cache_.get(rel, &cm)) {
-            if (out_lower_index) *out_lower_index = cm.lower_index;
-            if (out_canonical_name) *out_canonical_name = cm.canonical_name;
-            LookupResult r;
-            r.layer = cm.layer;
-            r.stat = cm.stat;
-            return r;
-        }
-        LookupResult r = ovl_->lookup(rel);
-        int li = -1;
-        if (r.layer == Layer::Lower) {
-            li = (ovl_->lowers().size() == 1) ? 0 : ovl_->visible_lower_index(rel);
-            DokanCachedMeta m;
-            m.layer = Layer::Lower;
-            m.lower_index = li;
-            m.stat = r.stat;
-            meta_cache_.put(rel, m);
-        } else if (read_only_ && r.layer == Layer::NotFound) {
-            DokanCachedMeta m;
-            m.layer = Layer::NotFound;
-            m.lower_index = -1;
-            meta_cache_.put(rel, m);
-        }
-        if (out_lower_index) *out_lower_index = li;
-        if (out_canonical_name) out_canonical_name->clear();
-        return r;
+        return meta_cache_.cached_lookup(
+            ovl_.get(), read_only_, rel, out_lower_index, out_canonical_name);
     }
 
     // ------------------------------------------------------------------
@@ -797,7 +632,7 @@ private:
                     delete ctx;
                     return rc == EEXIST ? STATUS_OBJECT_NAME_COLLISION : STATUS_ACCESS_DENIED;
                 }
-                self->meta_cache_.clear();
+                self->meta_cache_.invalidate_tree(ctx->rel_path);
                 ctx->layer = Layer::Upper;
                 changed = true;
             } else {
@@ -941,7 +776,7 @@ private:
                 std::wstring rel = rel_path(FileName);
                 self->ovl_->delete_path(rel);
                 const bool is_dir = (ctx && ctx->is_dir) || fi->IsDirectory;
-                if (is_dir) self->meta_cache_.clear();
+                if (is_dir) self->meta_cache_.invalidate_tree(rel);
                 else self->meta_cache_.invalidate(rel);
                 self->notify_change(ViewChangeKind::Subtree, rel);
                 if (!ctx || !ctx->deleted) {
@@ -1256,7 +1091,7 @@ private:
         int rc = self->ovl_->delete_path(rel);
         if (rc != 0 && rc != ENOENT)
             return STATUS_UNSUCCESSFUL;
-        if (is_dir) self->meta_cache_.clear();
+        if (is_dir) self->meta_cache_.invalidate_tree(rel);
         else self->meta_cache_.invalidate(rel);
         self->notify_change(ViewChangeKind::Subtree, rel);
         if (!ctx || !ctx->deleted) {
@@ -1293,7 +1128,8 @@ private:
         int rc = self->ovl_->rename(from, to);
         if (rc != 0) return STATUS_OBJECT_NAME_NOT_FOUND;
         if (is_dir) {
-            self->meta_cache_.clear();
+            self->meta_cache_.invalidate_tree(from);
+            self->meta_cache_.invalidate_tree(to);
         } else {
             self->meta_cache_.invalidate(from);
             self->meta_cache_.invalidate(to);
@@ -1631,7 +1467,7 @@ private:
                 if (now < last_io || (now - last_io) < ttl_sec * 1000ULL) continue;
 
                 append_worker_stats_log("pre_idle_trim");
-                meta_cache_.clear();
+                meta_cache_.trim_idle_ms(ttl_sec * 1000ULL);
                 if (ovl_) {
                     for (const auto &lower : ovl_->lowers()) {
                         if (lower) lower->trim_idle_caches(ttl_sec);
@@ -1660,7 +1496,7 @@ private:
     }
 
     std::unique_ptr<OverlayFs> ovl_;
-    DokanMetaCache meta_cache_;
+    OverlayMetaCache meta_cache_;
     uint64_t idle_ttl_sec_ = 180;
     std::atomic<uint64_t> last_io_ms_{steady_now_ms()};
     std::atomic<uint64_t> cb_read_calls_{0};

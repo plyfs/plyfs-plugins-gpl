@@ -9,9 +9,11 @@
 #include "unionfs/overlay_view_source.h"
 #include "vfsbridge/vfsbridge.h"
 #include "vfsbridge/view_mutation.h"
-#include "lower_meta_cache.h"
+#include "frontends/common/overlay_meta_cache.h"
 #include <winfsp/winfsp.h>
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #define OVERLAYFS_ALLOCATION_UNIT  4096
@@ -32,6 +34,11 @@ struct OverlayFileContext {
     size_t                readdir_index = 0;
     bool       modified = false;
     bool       deleted = false;
+    bool       opened_for_write = false;
+    FileStat   cached_stat{};      // Lower 不可变元数据缓存（CbGetFileInfo 零锁快路径）
+    bool       has_cached_stat = false;
+    std::atomic<bool> handle_opened{false};
+    std::mutex open_mu;
 };
 
 /// Per-filesystem context stored in FSP_FILE_SYSTEM->UserContext
@@ -42,7 +49,7 @@ struct OverlayFsContext {
     std::wstring volume_prefix;   // Volume prefix (e.g., \foo\bar)
     bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
     bool read_only = false;       // 只读零盘写入模式（内核 ReadOnlyVolume + 回调双重拒绝写操作）
-    LowerMetaLruCache lower_meta_cache; // PL01: 实例级有界 LRU，卸载即释放
+    OverlayMetaCache meta_cache;  // 共享有界 LRU 元数据缓存，按挂载实例隔离、卸载即释放
 };
 
 /// 创建 OverlayFs 并返回 WinFsp 文件系统。

@@ -15,6 +15,7 @@
 #include "vfsbridge/vfsbridge.h"
 #include "vfsbridge/view_mutation.h"
 #include "unionfs/overlay_view_source.h"
+#include "frontends/common/overlay_meta_cache.h"
 #include <windows.h>
 #ifdef _ReadWriteBarrier
 #undef _ReadWriteBarrier
@@ -272,23 +273,7 @@ private:
     }
 
     static uint64_t read_idle_ttl_sec() noexcept {
-        wchar_t buf[64]{};
-        const DWORD n = GetEnvironmentVariableW(
-            L"PLYFS_CACHE_IDLE_TTL_SEC", buf, static_cast<DWORD>(std::size(buf)));
-        if (n == 0 || n >= std::size(buf)) return 90;
-        uint64_t val = 0;
-        bool has_digit = false;
-        for (DWORD i = 0; i < n; ++i) {
-            const wchar_t ch = buf[i];
-            if (ch == L' ' || ch == L'\t') continue;
-            if (ch < L'0' || ch > L'9') return 90;
-            has_digit = true;
-            const uint64_t d = static_cast<uint64_t>(ch - L'0');
-            if (val > (UINT64_MAX - d) / 10ULL) return 90;
-            val = val * 10ULL + d;
-        }
-        if (!has_digit) return 90;
-        return val > 86400ULL ? 86400ULL : val;
+        return read_overlay_cache_idle_ttl_sec(90ULL);
     }
 
     void start_idle_trim_thread() {
