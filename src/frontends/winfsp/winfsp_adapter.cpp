@@ -556,9 +556,10 @@ static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
     OverlayFileContext *fc = alloc_file_context(rel);
     if (!fc) return STATUS_INSUFFICIENT_RESOURCES;
 
-    if (!for_write && r.layer == Layer::Lower && cached_li >= 0) {
+    if (!for_write && r.layer == Layer::Lower &&
+        (cached_li >= 0 || !want_data_read(granted_access))) {
         FileHandle h = nullptr;
-        if (want_data_read(granted_access)) {
+        if (want_data_read(granted_access) && cached_li >= 0) {
             Backend *bk = ovl->backend_of(Layer::Lower, cached_li);
             const int rc = bk ? bk->open(rel, &h, false) : EIO;
             trace_directory_callback("open-return", rel, rc,
@@ -1228,6 +1229,10 @@ static NTSTATUS CbReadDirectory(FSP_FILE_SYSTEM *fs,
         auto *fs_ctx = (OverlayFsContext *)fs->UserContext;
         if (fs_ctx && fs_ctx->read_only && ovl->lowers().size() == 1) {
             fs_ctx->meta_cache.put_dir_entries(rel, fc->readdir_cache, 0);
+        } else if (fs_ctx && !fs_ctx->read_only && !rel.empty() && ovl->upper_backend() &&
+                   !ovl->upper_backend()->exists(rel)) {
+            const int prefill_li = (ovl->lowers().size() == 1) ? 0 : -1;
+            fs_ctx->meta_cache.put_dir_entries(rel, fc->readdir_cache, prefill_li);
         }
         // WinFsp 非根目录必须返回 "." 与 ".." 条目，否则空子目录在 FindFirstFileW("*")
         // 下会收到 STATUS_NO_SUCH_FILE / ERROR_FILE_NOT_FOUND。

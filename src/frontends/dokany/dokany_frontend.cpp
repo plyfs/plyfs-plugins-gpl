@@ -315,6 +315,9 @@ public:
         // 使用官方推荐的 MOUNT_MANAGER（替代易引发异常卸载的 REMOVABLE），
         // 只读模式叠加 WRITE_PROTECT 由内核与回调双重拦截写入。
         opt.Options = DOKAN_OPTION_MOUNT_MANAGER;
+        // 开启 Dokany 2.x 内核-用户态 IPC 批处理（默认开启，可用 PLYFS_DOKANY_IPC_BATCHING=0 关闭）
+        if (read_overlay_env_u64(L"PLYFS_DOKANY_IPC_BATCHING", 1ULL, 1ULL) != 0)
+            opt.Options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
         if (read_only_)
             opt.Options |= DOKAN_OPTION_WRITE_PROTECT;
         opt.GlobalContext = reinterpret_cast<ULONG64>(this);
@@ -342,6 +345,7 @@ public:
         ops.SetFileTime         = cb_set_time;
         ops.GetDiskFreeSpace    = cb_free_space;
         ops.GetVolumeInformation = cb_volume_info;
+        ops.GetFileSecurity     = cb_get_security;
         ops.Mounted             = cb_mounted;
         ops.Unmounted           = cb_unmounted;
 
@@ -673,12 +677,13 @@ private:
         if (exists) {
             bool for_write = want_write(DesiredAccess) || overwrite;
             changed = for_write;
-            if (!for_write && !overwrite && r.layer == Layer::Lower && cached_li >= 0) {
+            if (!for_write && !overwrite && r.layer == Layer::Lower &&
+                (cached_li >= 0 || !want_data_read(DesiredAccess))) {
                 layer = Layer::Lower;
                 lower_index = cached_li;
                 ctx->cached_stat = r.stat;
                 ctx->has_cached_stat = true;
-                if (want_data_read(DesiredAccess)) {
+                if (want_data_read(DesiredAccess) && lower_index >= 0) {
                     // 不可变 Lower 直连打开：跳过 open_ex 内二次 lookup + find_lower
                     bk = self->ovl_->backend_of(Layer::Lower, lower_index);
                     if (!bk) {
@@ -691,7 +696,7 @@ private:
                         return map_overlay_err(rc, STATUS_ACCESS_DENIED);
                     }
                 }
-                // 纯属性/stat 打开（!want_data_read）延迟到 cb_read 按需打开后端句柄
+                // 纯属性/stat 打开（!want_data_read）延迟到 cb_read 按需打开后端句柄（零 open_ex 开销）
             } else {
                 rc = self->ovl_->open_ex(ctx->rel_path, for_write, &fh, &layer, &lower_index);
                 if (rc != 0) { delete ctx; return map_overlay_err(rc, STATUS_ACCESS_DENIED); }
@@ -1081,6 +1086,12 @@ private:
             return STATUS_UNSUCCESSFUL;
         if (self->read_only_ && self->ovl_->lowers().size() == 1) {
             self->meta_cache_.put_dir_entries(rel, entries, 0);
+        } else if (!self->read_only_ && !rel.empty() && self->ovl_->upper_backend() &&
+                   !self->ovl_->upper_backend()->exists(rel)) {
+            // 未触碰的 Lower 目录（upper 中不存在该目录，必无 upper 覆盖或白障）：
+            // 安全预填充全部不可变 Lower 子项，大幅加速 git status / cmake 遍历。
+            const int prefill_li = (self->ovl_->lowers().size() == 1) ? 0 : -1;
+            self->meta_cache_.put_dir_entries(rel, entries, prefill_li);
         }
         for (const auto &e : entries) {
             if (!match_all &&
@@ -1331,6 +1342,84 @@ private:
         if (self && self->read_only_)
             flags |= FILE_READ_ONLY_VOLUME;
         *FileSystemFlags = flags;
+        return STATUS_SUCCESS;
+    }
+
+    struct CachedAllowAllSd {
+        alignas(8) uint8_t bytes[512]{};
+        ULONG size = 0;
+        bool valid = false;
+
+        CachedAllowAllSd() {
+            HANDLE tok = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+                return;
+            alignas(8) uint8_t user_sid_buf[SECURITY_MAX_SID_SIZE];
+            DWORD token_info_len = 0;
+            const BOOL ok = GetTokenInformation(
+                tok, TokenUser, user_sid_buf, sizeof(user_sid_buf), &token_info_len);
+            CloseHandle(tok);
+            if (!ok || token_info_len < sizeof(TOKEN_USER))
+                return;
+
+            PSID user_sid = ((PTOKEN_USER)user_sid_buf)->User.Sid;
+            DWORD sid_len = GetLengthSid(user_sid);
+
+            alignas(8) uint8_t world_sid[SECURITY_MAX_SID_SIZE];
+            DWORD world_len = sizeof(world_sid);
+            if (!CreateWellKnownSid(WinWorldSid, nullptr, (PSID)world_sid, &world_len))
+                return;
+
+            constexpr size_t kAceHdr = FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart);
+            const size_t kAceLen = kAceHdr + world_len;
+            const size_t kAclLen = 8 + kAceLen;
+            const size_t kTotal = 20 + sid_len * 2 + kAclLen;
+            if (kTotal > sizeof(bytes))
+                return;
+
+            std::memset(bytes, 0, sizeof(bytes));
+            bytes[0] = 1;
+            bytes[2] = 0x04;
+            bytes[3] = 0x80;
+            *(DWORD *)(bytes + 4) = 20;
+            *(DWORD *)(bytes + 8) = 20 + sid_len;
+            *(DWORD *)(bytes + 12) = 0;
+            *(DWORD *)(bytes + 16) = 20 + sid_len * 2;
+
+            for (int s = 0; s < 2; ++s)
+                std::memcpy(bytes + 20 + s * sid_len, user_sid, sid_len);
+
+            uint8_t *acl = bytes + 20 + sid_len * 2;
+            acl[0] = 2;
+            *(WORD *)(acl + 2) = (WORD)kAclLen;
+            *(WORD *)(acl + 4) = 1;
+
+            uint8_t *ace = acl + 8;
+            ace[0] = 0;
+            *(WORD *)(ace + 2) = (WORD)kAceLen;
+            *(DWORD *)(ace + 4) = 0x001F01FF;
+            std::memcpy(ace + kAceHdr, world_sid, world_len);
+
+            size = static_cast<ULONG>(kTotal);
+            valid = true;
+        }
+    };
+
+    static NTSTATUS DOKAN_CALLBACK cb_get_security(
+        LPCWSTR,
+        PSECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR SecurityDescriptor,
+        ULONG BufferLength,
+        PULONG LengthNeeded,
+        PDOKAN_FILE_INFO) {
+        static const CachedAllowAllSd kCachedSd;
+        if (!kCachedSd.valid)
+            return STATUS_NOT_IMPLEMENTED;
+        if (LengthNeeded)
+            *LengthNeeded = kCachedSd.size;
+        if (!SecurityDescriptor || BufferLength < kCachedSd.size)
+            return STATUS_BUFFER_OVERFLOW;
+        std::memcpy(SecurityDescriptor, kCachedSd.bytes, kCachedSd.size);
         return STATUS_SUCCESS;
     }
 
