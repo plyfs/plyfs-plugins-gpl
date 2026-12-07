@@ -48,6 +48,8 @@ struct OverlayFsContext {
     std::shared_ptr<OverlayViewSource> view_source;
     std::shared_ptr<ViewMutationDispatcher> mutation_dispatcher;
     std::wstring volume_prefix;   // Volume prefix (e.g., \foo\bar)
+    std::wstring upper_root;      // 原始上层 NTFS 根路径（供 CbGetDirInfoByName O(1) 还原真实大小写）
+    std::vector<std::wstring> lower_ntfs_roots; // 每个 lower 对应的 NTFS 根路径（非 NTFS 后端为空）
     bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
     bool read_only = false;       // 只读零盘写入模式（内核 ReadOnlyVolume + 回调双重拒绝写操作）
     OverlayMetaCache meta_cache;  // 共享有界 LRU 元数据缓存，按挂载实例隔离、卸载即释放

@@ -1334,6 +1334,20 @@ static UINT64 fnv1a_path_index(const std::wstring &norm_key) noexcept {
     return h | 1ULL;
 }
 
+static std::wstring resolve_ntfs_exact_basename(const std::wstring &root,
+                                                const std::wstring &rel) {
+    if (root.empty() || rel.empty()) return {};
+    std::wstring full = root;
+    if (full.back() != L'\\' && full.back() != L'/') full.push_back(L'\\');
+    full += rel;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileExW(full.c_str(), FindExInfoBasic, &fd,
+                                FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    FindClose(h);
+    return fd.cFileName;
+}
+
 static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
                                    PVOID file_context0,
                                    PWSTR file_name,
@@ -1355,22 +1369,24 @@ static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
         ? std::wstring(file_name)
         : (fc->path + L"\\" + file_name);
 
+    int cached_li = -1;
     std::wstring canonical_name;
-    LookupResult r = cached_lookup_fs(fs, child_rel, nullptr, &canonical_name);
+    LookupResult r = cached_lookup_fs(fs, child_rel, &cached_li, &canonical_name);
+    auto *fs_ctx = fs ? (OverlayFsContext *)fs->UserContext : nullptr;
+    OverlayFs *ovl = fs_ctx ? fs_ctx->overlay.get() : nullptr;
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted) {
-        auto *fs_ctx = fs ? (OverlayFsContext *)fs->UserContext : nullptr;
-        OverlayFs *ovl = fs_ctx ? fs_ctx->overlay.get() : nullptr;
         if (ovl) {
             if (fs_ctx->read_only && ovl->lowers().size() == 1) {
                 if (!fs_ctx->meta_cache.is_dir_indexed_complete(fc->path)) {
                     std::vector<DirEntry> entries;
                     if (ovl->readdir(fc->path, &entries) == 0) {
                         fs_ctx->meta_cache.put_dir_entries(fc->path, entries, 0);
-                        r = cached_lookup_fs(fs, child_rel, nullptr, &canonical_name);
+                        r = cached_lookup_fs(fs, child_rel, &cached_li, &canonical_name);
                         if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted) {
                             for (const auto &e : entries) {
                                 if (_wcsicmp(e.name.c_str(), file_name) == 0) {
                                     r.layer = Layer::Lower;
+                                    r.lower_index = 0;
                                     r.stat.file_size = e.file_size;
                                     r.stat.alloc_size = (e.file_size + 4095ULL) & ~4095ULL;
                                     r.stat.creation_time = e.creation_time;
@@ -1402,6 +1418,31 @@ static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
     }
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
         return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    // WinFsp 在 CaseSensitiveSearch=0 卷上会传入全大写 FileName（如 BLD-L3）；
+    // 必须还原真实磁盘/后端大小写，避免 CMake/Ninja/Git 等工具看到大写化路径。
+    if (canonical_name.empty() && fs_ctx) {
+        if (r.layer == Layer::Upper && fs_ctx->upper_is_ntfs && !fs_ctx->upper_root.empty()) {
+            canonical_name = resolve_ntfs_exact_basename(fs_ctx->upper_root, child_rel);
+        } else if (r.layer == Layer::Lower) {
+            const int li = cached_li >= 0 ? cached_li : r.lower_index;
+            if (li >= 0 && static_cast<size_t>(li) < fs_ctx->lower_ntfs_roots.size() &&
+                !fs_ctx->lower_ntfs_roots[static_cast<size_t>(li)].empty()) {
+                canonical_name = resolve_ntfs_exact_basename(
+                    fs_ctx->lower_ntfs_roots[static_cast<size_t>(li)], child_rel);
+            } else if (ovl) {
+                std::vector<DirEntry> entries;
+                if (ovl->readdir(fc->path, &entries) == 0) {
+                    for (const auto &e : entries) {
+                        if (_wcsicmp(e.name.c_str(), file_name) == 0) {
+                            canonical_name = e.name;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const std::wstring &out_name = canonical_name.empty()
         ? std::wstring(file_name)
@@ -1649,6 +1690,8 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     const BackendCacheHints cache_hints = load_overlay_backend_cache_hints();
 
     std::vector<std::unique_ptr<Backend>> lowers;
+    std::vector<std::wstring> lower_ntfs_roots;
+    lower_ntfs_roots.reserve(lower_paths.size());
     for (size_t i = 0; i < lower_paths.size(); ++i) {
         const auto &lower_path = lower_paths[i];
         const BackendPlan &plan = lower_plans[i];
@@ -1665,6 +1708,7 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
             return STATUS_INVALID_PARAMETER;
         lower->configure_cache(cache_hints);
         lowers.push_back(std::move(lower));
+        lower_ntfs_roots.push_back(bk_name == "ntfs" ? effective_lp : std::wstring());
     }
 
     // Create overlay
@@ -1721,6 +1765,8 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     ctx->view_source = std::make_shared<OverlayViewSource>(ctx->overlay.get());
     ctx->volume_prefix = volume_prefix;
     ctx->upper_is_ntfs = !read_only && (effective_upper == "ntfs");
+    if (ctx->upper_is_ntfs) ctx->upper_root = upper_path;
+    ctx->lower_ntfs_roots = std::move(lower_ntfs_roots);
     ctx->read_only = read_only;
     fs->UserContext = ctx;
 
