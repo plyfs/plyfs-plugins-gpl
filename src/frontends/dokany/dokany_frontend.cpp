@@ -315,14 +315,22 @@ public:
         // 使用官方推荐的 MOUNT_MANAGER（替代易引发异常卸载的 REMOVABLE），
         // 只读模式叠加 WRITE_PROTECT 由内核与回调双重拦截写入。
         opt.Options = DOKAN_OPTION_MOUNT_MANAGER;
-        // 开启 Dokany 2.x 内核-用户态 IPC 批处理（默认开启，可用 PLYFS_DOKANY_IPC_BATCHING=0 关闭）
-        if (read_overlay_env_u64(L"PLYFS_DOKANY_IPC_BATCHING", 1ULL, 1ULL) != 0)
+        // Dokany 2.x 的 DOKAN_OPTION_ALLOW_IPC_BATCHING 在 2.1~2.3.1 存在 BOOLEAN 截断导致
+        // ERROR_NO_SYSTEM_RESOURCES 超时并触发驱动自动卸载的缺陷（dokan-dev/dokany#1340），
+        // 进而放大卸载竞态（#1335）。默认关闭，仅在显式设置 PLYFS_DOKANY_IPC_BATCHING=1 时开启。
+        if (read_overlay_env_u64(L"PLYFS_DOKANY_IPC_BATCHING", 0ULL, 1ULL) != 0)
             opt.Options |= DOKAN_OPTION_ALLOW_IPC_BATCHING;
         if (read_only_)
             opt.Options |= DOKAN_OPTION_WRITE_PROTECT;
         opt.GlobalContext = reinterpret_cast<ULONG64>(this);
         opt.MountPoint = const_cast<wchar_t *>(mp.c_str());
-        opt.Timeout = 15000;
+        // 默认放宽到 60s（可通过 PLYFS_DOKANY_TIMEOUT_MS 在 [15000, 300000] 内调优），
+        // 降低高并发 I/O 或重启后清理场景下 DokanTimeoutThread 与正常卸载竞态触发 #1335 的概率。
+        uint64_t timeout_ms = read_overlay_env_u64(L"PLYFS_DOKANY_TIMEOUT_MS", 60000ULL, 300000ULL);
+        if (timeout_ms < 15000ULL) {
+            timeout_ms = 15000ULL;
+        }
+        opt.Timeout = static_cast<ULONG>(timeout_ms);
         opt.AllocationUnitSize = 4096;
         opt.SectorSize = 512;
 
@@ -494,7 +502,8 @@ private:
         }
         const DWORD err = GetLastError();
         if (err != ERROR_NO_SUCH_DEVICE && err != ERROR_FILE_NOT_FOUND &&
-            err != ERROR_PATH_NOT_FOUND) {
+            err != ERROR_PATH_NOT_FOUND && err != ERROR_INVALID_FUNCTION &&
+            err != ERROR_BAD_NETPATH) {
             return;
         }
         cleanup_mount_point(mp);
@@ -1625,13 +1634,37 @@ private:
     std::condition_variable idle_trim_cv_;
     bool idle_trim_stop_ = false;
     std::thread idle_trim_thread_;
+    static HANDLE acquire_cross_process_dokan_remove_mutex() noexcept {
+        // 跨进程串行化 FSCTL_EVENT_RELEASE：多 worker 同时卸载（如批量 destroy / 关机 / 注销）
+        // 若并发进入 dokan2.sys!DokanEventRelease 仍可能触发竞态（dokany#1335）。
+        // 优先尝试 Global 命名互斥量（跨会话串行）；受限时回退 Local（当前会话串行）。
+        HANDLE h = CreateMutexW(nullptr, FALSE, L"Global\\PlyFS.DokanRemoveMountPoint.v1");
+        if (!h) {
+            h = CreateMutexW(nullptr, FALSE, L"Local\\PlyFS.DokanRemoveMountPoint.v1");
+        }
+        if (!h) return nullptr;
+        const DWORD wait_rc = WaitForSingleObject(h, 15000);
+        if (wait_rc == WAIT_OBJECT_0 || wait_rc == WAIT_ABANDONED) {
+            return h;
+        }
+        CloseHandle(h);
+        return nullptr;
+    }
+
     static void invoke_remove_mount_point_serialized(const std::wstring &mp) noexcept {
         if (mp.empty()) return;
-        // 进程内串行化 FSCTL_EVENT_RELEASE，配合 DokanUnmountGuard 彻底规避
+        // 进程内 + 跨进程双重串行化 FSCTL_EVENT_RELEASE，配合 DokanUnmountGuard 规避
         // dokan2.sys!DokanEventRelease 并发重入竞态（dokany#1335）。
         static std::mutex g_dokan_remove_mu;
         std::lock_guard<std::mutex> lk(g_dokan_remove_mu);
+        HANDLE cross_mu = acquire_cross_process_dokan_remove_mutex();
         DokanRemoveMountPoint(mp.c_str());
+        // 给内核 VCB 拆卸留出极短错峰窗口，避免下一进程立即贴身进入 DokanEventRelease。
+        Sleep(50);
+        if (cross_mu) {
+            ReleaseMutex(cross_mu);
+            CloseHandle(cross_mu);
+        }
     }
 
     void dispatch_deferred_remove(std::wstring mp) {

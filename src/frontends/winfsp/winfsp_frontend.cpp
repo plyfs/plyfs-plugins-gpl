@@ -336,7 +336,36 @@ static std::unique_ptr<VfsFrontend> create_winfsp_frontend(const FrontendConfig 
 
 // WinFsp 可用性检测（在本插件 DLL 内探测，不污染 vfsbridge 核心）
 static bool winfsp_available() {
-    // WinFsp 驱动存在检查（常见安装路径）
+    // 若宿主（例如 service_owned Worker / cowgit）已通过受控校验并预加载
+    // winfsp-x64.dll，直接复用已加载模块，绝不触发 PATH 回退。
+    if (GetModuleHandleW(L"winfsp-x64.dll") != nullptr) {
+        return true;
+    }
+    const wchar_t *reg_keys[] = {
+        L"SOFTWARE\\WOW6432Node\\WinFsp",
+        L"SOFTWARE\\WinFsp",
+    };
+    for (const wchar_t *subkey : reg_keys) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &key) == ERROR_SUCCESS) {
+            wchar_t dir[MAX_PATH]{};
+            DWORD bytes = sizeof(dir);
+            DWORD type = 0;
+            const LONG rc = RegQueryValueExW(
+                key, L"InstallDir", nullptr, &type,
+                reinterpret_cast<LPBYTE>(dir), &bytes);
+            RegCloseKey(key);
+            if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && dir[0] != L'\0') {
+                std::wstring dll(dir);
+                if (!dll.empty() && dll.back() != L'\\') dll.push_back(L'\\');
+                dll += L"bin\\winfsp-x64.dll";
+                const DWORD attr = GetFileAttributesW(dll.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
     const char *paths[] = {
         "C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll",
         "C:\\Program Files\\WinFsp\\bin\\winfsp-x64.dll",
@@ -344,12 +373,6 @@ static bool winfsp_available() {
     for (auto p : paths) {
         if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES)
             return true;
-    }
-    // 兜底：尝试加载（驱动可能在其他路径）
-    HMODULE h = LoadLibraryA("winfsp-x64.dll");
-    if (h) {
-        FreeLibrary(h);
-        return true;
     }
     return false;
 }
