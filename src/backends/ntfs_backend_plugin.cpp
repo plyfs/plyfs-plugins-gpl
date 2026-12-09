@@ -106,6 +106,8 @@ std::unique_ptr<Backend> create_ntfs_backend(const std::wstring &path) {
     if (!raw_port || !raw_port->is_open()) {
         raw_port = unionfs_backends::open_block_container(path, true);
         ro = true;
+    } else if (raw_port->is_readonly()) {
+        ro = true;
     }
     if (!raw_port || !raw_port->is_open())
         return nullptr;
@@ -145,7 +147,7 @@ VFSBRIDGE_EXPORT_PLUGIN_ABI()
 
 extern "C" __declspec(dllexport) void vfsbridge_plugin_init() {
     BackendDescriptor desc;
-    desc.name = "ntfs";
+    desc.name = "ntfs-image";
     desc.plugin_dll = L"ntfs-backend.dll";
     desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_WRITABLE |
                         BACKEND_CAP_BLOCK_CONTAINER;

@@ -106,6 +106,8 @@ std::unique_ptr<Backend> create_fuse2fs_backend(const std::wstring &path) {
     if (!raw_port || !raw_port->is_open()) {
         raw_port = unionfs_backends::open_block_container(path, true);
         ro = true;
+    } else if (raw_port->is_readonly()) {
+        ro = true;
     }
     if (!raw_port || !raw_port->is_open())
         return nullptr;
