@@ -52,7 +52,10 @@ struct OverlayFsContext {
     std::vector<std::wstring> lower_ntfs_roots; // 每个 lower 对应的 NTFS 根路径（非 NTFS 后端为空）
     bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
     bool read_only = false;       // 只读零盘写入模式（内核 ReadOnlyVolume + 回调双重拒绝写操作）
+    bool has_case_sensitive_backend = false; // 存在非 NTFS 后端时启用 CaseSensitiveSearch=0 大小写路径还原
     OverlayMetaCache meta_cache;  // 共享有界 LRU 元数据缓存，按挂载实例隔离、卸载即释放
+    std::mutex dir_case_mu;
+    plyfs::BoundedLruCache<std::wstring, std::wstring> dir_case_cache{8192};
 };
 
 /// 创建 OverlayFs 并返回 WinFsp 文件系统。

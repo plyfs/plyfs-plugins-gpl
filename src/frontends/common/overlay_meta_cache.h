@@ -27,6 +27,7 @@ struct OverlayCachedMeta {
     int lower_index = -1;
     FileStat stat{};
     std::wstring canonical_name;
+    std::wstring canonical_rel;
 };
 
 class OverlayMetaCache {
@@ -82,6 +83,11 @@ public:
                          int lower_index) {
         if (cache_.capacity() == 0) return;
         const std::wstring parent_key = normalize_key(parent_rel);
+        std::wstring parent_clean = parent_rel;
+        while (!parent_clean.empty() && (parent_clean.front() == L'\\' || parent_clean.front() == L'/'))
+            parent_clean.erase(parent_clean.begin());
+        while (!parent_clean.empty() && (parent_clean.back() == L'\\' || parent_clean.back() == L'/'))
+            parent_clean.pop_back();
         // 锁外构造归一化 key 与 OverlayCachedMeta，缩短 mu_ 临界区持有时间
         std::vector<std::pair<std::wstring, OverlayCachedMeta>> staged;
         staged.reserve(entries.size());
@@ -108,6 +114,7 @@ public:
             m.stat.attributes = e.attributes;
             m.stat.is_directory = (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             m.canonical_name = e.name;
+            m.canonical_rel = parent_clean.empty() ? e.name : (parent_clean + L"\\" + e.name);
             staged.emplace_back(std::move(key), std::move(m));
         }
 
@@ -135,7 +142,9 @@ public:
                                bool read_only,
                                const std::wstring &rel,
                                int *out_lower_index,
-                               std::wstring *out_canonical_name = nullptr) {
+                               std::wstring *out_canonical_name = nullptr,
+                               std::wstring *out_canonical_rel = nullptr,
+                               bool cache_negative = true) {
         const bool use_cache = (cache_.capacity() > 0);
         std::wstring key;
         if (use_cache) {
@@ -149,6 +158,7 @@ public:
             if (hit) {
                 if (out_lower_index) *out_lower_index = cm.lower_index;
                 if (out_canonical_name) *out_canonical_name = cm.canonical_name;
+                if (out_canonical_rel) *out_canonical_rel = cm.canonical_rel;
                 LookupResult r;
                 r.layer = cm.layer;
                 r.stat = cm.stat;
@@ -168,15 +178,20 @@ public:
                 m.layer = Layer::Lower;
                 m.lower_index = li;
                 m.stat = r.stat;
+                m.canonical_rel = rel;
                 std::lock_guard<std::mutex> lk(mu_);
                 cache_.put(key, std::move(m));
             }
-        } else if (read_only && r.layer == Layer::NotFound && use_cache) {
+            if (out_canonical_rel) *out_canonical_rel = rel;
+        } else if (read_only && cache_negative && r.layer == Layer::NotFound && use_cache) {
             OverlayCachedMeta m;
             m.layer = Layer::NotFound;
             m.lower_index = -1;
             std::lock_guard<std::mutex> lk(mu_);
             cache_.put(key, std::move(m));
+            if (out_canonical_rel) out_canonical_rel->clear();
+        } else {
+            if (out_canonical_rel) out_canonical_rel->clear();
         }
         if (out_lower_index) *out_lower_index = li;
         if (out_canonical_name) out_canonical_name->clear();

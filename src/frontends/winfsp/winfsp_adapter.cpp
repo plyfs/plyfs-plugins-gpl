@@ -69,6 +69,63 @@ static void trace_directory_callback(const char *event, const std::wstring &path
 /*  COW/whiteout/rename 时经 invalidate_lower_cache() 失效。        */
 /* ================================================================ */
 
+static void put_dir_case(OverlayFsContext *ctx, const std::wstring &exact_dir) {
+    if (!ctx || !ctx->has_case_sensitive_backend || exact_dir.empty()) return;
+    const std::wstring key = OverlayMetaCache::normalize_key(exact_dir);
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lk(ctx->dir_case_mu);
+    ctx->dir_case_cache.put(key, exact_dir);
+}
+
+static void invalidate_dir_case(OverlayFsContext *ctx, const std::wstring &path, bool is_tree) {
+    if (!ctx || !ctx->has_case_sensitive_backend) return;
+    const std::wstring key = OverlayMetaCache::normalize_key(path);
+    std::lock_guard<std::mutex> lk(ctx->dir_case_mu);
+    if (key.empty()) {
+        ctx->dir_case_cache.clear();
+        return;
+    }
+    if (!is_tree) {
+        ctx->dir_case_cache.erase(key);
+        return;
+    }
+    const std::wstring prefix = key + L"\\";
+    ctx->dir_case_cache.erase_if([&](const std::wstring &k, const std::wstring &) {
+        return k == key || (k.size() > prefix.size() && k.compare(0, prefix.size(), prefix) == 0);
+    });
+}
+
+static std::wstring rewrite_prefix_from_dir_case_cache(OverlayFsContext *ctx,
+                                                       const std::wstring &rel) {
+    if (!ctx || !ctx->has_case_sensitive_backend || rel.empty()) return rel;
+    std::wstring clean = rel;
+    std::replace(clean.begin(), clean.end(), L'/', L'\\');
+    while (!clean.empty() && clean.front() == L'\\') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == L'\\') clean.pop_back();
+    if (clean.empty()) return clean;
+
+    std::lock_guard<std::mutex> lk(ctx->dir_case_mu);
+    std::wstring exact;
+    if (ctx->dir_case_cache.get(OverlayMetaCache::normalize_key(clean), &exact)) {
+        return exact;
+    }
+    size_t pos = clean.find_last_of(L'\\');
+    while (pos != std::wstring::npos) {
+        const std::wstring prefix = clean.substr(0, pos);
+        if (ctx->dir_case_cache.get(OverlayMetaCache::normalize_key(prefix), &exact)) {
+            return exact + clean.substr(pos);
+        }
+        pos = (pos == 0) ? std::wstring::npos : clean.find_last_of(L'\\', pos - 1);
+    }
+    return clean;
+}
+
+static std::wstring path_basename(const std::wstring &rel) {
+    if (rel.empty()) return {};
+    const size_t pos = rel.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? rel : rel.substr(pos + 1);
+}
+
 static void invalidate_lower_cache(FSP_FILE_SYSTEM *fs,
                                    const std::wstring &path,
                                    bool is_tree = false) {
@@ -76,6 +133,7 @@ static void invalidate_lower_cache(FSP_FILE_SYSTEM *fs,
     auto *ctx = (OverlayFsContext *)fs->UserContext;
     if (is_tree) ctx->meta_cache.invalidate_tree(path);
     else ctx->meta_cache.invalidate(path);
+    invalidate_dir_case(ctx, path, is_tree);
 }
 
 static LookupResult cached_lookup_fs(FSP_FILE_SYSTEM *fs,
@@ -90,6 +148,177 @@ static LookupResult cached_lookup_fs(FSP_FILE_SYSTEM *fs,
     }
     return ctx->meta_cache.cached_lookup(
         ctx->overlay.get(), ctx->read_only, rel, out_lower_index, out_canonical_name);
+}
+
+/// 在 WinFsp CaseSensitiveSearch=0 卷上，将内核可能大写化的路径（如 CWD 相对打开产生的
+/// "\REPO\.git\config"）还原为后端真实大小写路径（如 "repo\.git\config"）。
+/// 纯 NTFS 卷零额外开销；非 NTFS 后端优先命中 dir_case_cache / exact lookup，仅 miss 时逐段 readdir。
+static LookupResult resolve_lookup_fs(FSP_FILE_SYSTEM *fs,
+                                      const std::wstring &rel,
+                                      std::wstring *out_resolved = nullptr,
+                                      int *out_lower_index = nullptr,
+                                      std::wstring *out_canonical_name = nullptr) {
+    auto *ctx = fs ? (OverlayFsContext *)fs->UserContext : nullptr;
+    if (!ctx || !ctx->overlay) {
+        if (out_resolved) *out_resolved = rel;
+        if (out_lower_index) *out_lower_index = -1;
+        if (out_canonical_name) out_canonical_name->clear();
+        return {};
+    }
+    if (!ctx->has_case_sensitive_backend || rel.empty()) {
+        if (out_resolved) *out_resolved = rel;
+        return ctx->meta_cache.cached_lookup(
+            ctx->overlay.get(), ctx->read_only, rel, out_lower_index, out_canonical_name);
+    }
+
+    OverlayFs *ovl = ctx->overlay.get();
+    const std::wstring candidate = rewrite_prefix_from_dir_case_cache(ctx, rel);
+
+    // 1. 先检查 OverlayMetaCache（含 Lower 缓存与 RO 负缓存）
+    OverlayCachedMeta cm;
+    if (ctx->meta_cache.get(candidate, &cm)) {
+        if (cm.layer == Layer::NotFound) {
+            if (out_resolved) *out_resolved = candidate;
+            if (out_lower_index) *out_lower_index = -1;
+            if (out_canonical_name) out_canonical_name->clear();
+            return {};
+        }
+        if (cm.layer == Layer::Lower && !cm.canonical_rel.empty()) {
+            if (cm.stat.is_directory) put_dir_case(ctx, cm.canonical_rel);
+            if (out_resolved) *out_resolved = cm.canonical_rel;
+            if (out_lower_index) *out_lower_index = cm.lower_index;
+            if (out_canonical_name) *out_canonical_name = cm.canonical_name;
+            LookupResult r;
+            r.layer = cm.layer;
+            r.stat = cm.stat;
+            r.lower_index = cm.lower_index;
+            return r;
+        }
+    }
+
+    // 2. 尝试改写前缀后的直接 lookup（绝大多数请求一次命中，零 readdir）
+    LookupResult r = ovl->lookup(candidate);
+    if (r.layer == Layer::Upper || r.layer == Layer::Lower) {
+        if (r.stat.is_directory) put_dir_case(ctx, candidate);
+        int li = -1;
+        if (r.layer == Layer::Lower) {
+            li = (r.lower_index >= 0)
+                     ? r.lower_index
+                     : ((ovl->lowers().size() == 1) ? 0 : ovl->visible_lower_index(candidate));
+            r.lower_index = li;
+            OverlayCachedMeta m;
+            m.layer = Layer::Lower;
+            m.lower_index = li;
+            m.stat = r.stat;
+            m.canonical_rel = candidate;
+            ctx->meta_cache.put(candidate, m);
+        }
+        if (out_resolved) *out_resolved = candidate;
+        if (out_lower_index) *out_lower_index = li;
+        if (out_canonical_name) out_canonical_name->clear();
+        return r;
+    }
+
+    // 3. 逐段大小写无关匹配（处理 WinFsp 上送的大写目录/文件名，如 REPO\.git\config）
+    std::wstring cur;
+    LookupResult last_r{};
+    size_t i = 0;
+    const size_t n = candidate.size();
+    bool any_comp = false;
+    while (i < n) {
+        while (i < n && (candidate[i] == L'\\' || candidate[i] == L'/')) ++i;
+        if (i >= n) break;
+        size_t j = i;
+        while (j < n && candidate[j] != L'\\' && candidate[j] != L'/') ++j;
+        const std::wstring comp = candidate.substr(i, j - i);
+        i = j;
+        any_comp = true;
+
+        const std::wstring trial = cur.empty() ? comp : (cur + L"\\" + comp);
+        LookupResult tr = ovl->lookup(trial);
+        if (tr.layer == Layer::Upper || tr.layer == Layer::Lower) {
+            cur = trial;
+            last_r = tr;
+            if (tr.stat.is_directory) put_dir_case(ctx, cur);
+            continue;
+        }
+
+        std::vector<DirEntry> entries;
+        bool matched = false;
+        if (ovl->readdir(cur, &entries) == 0) {
+            for (const auto &e : entries) {
+                if (_wcsicmp(e.name.c_str(), comp.c_str()) == 0) {
+                    const std::wstring next_path = cur.empty() ? e.name : (cur + L"\\" + e.name);
+                    LookupResult er = ovl->lookup(next_path);
+                    if (er.layer == Layer::Upper || er.layer == Layer::Lower) {
+                        cur = next_path;
+                        last_r = er;
+                        if (er.stat.is_directory) put_dir_case(ctx, cur);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!matched) {
+            if (ctx->read_only) {
+                OverlayCachedMeta nm;
+                nm.layer = Layer::NotFound;
+                nm.lower_index = -1;
+                ctx->meta_cache.put(candidate, nm);
+            }
+            if (out_resolved) *out_resolved = candidate;
+            if (out_lower_index) *out_lower_index = -1;
+            if (out_canonical_name) out_canonical_name->clear();
+            return {};
+        }
+    }
+
+    if (!any_comp) {
+        if (out_resolved) *out_resolved = candidate;
+        if (out_lower_index) *out_lower_index = -1;
+        if (out_canonical_name) out_canonical_name->clear();
+        return {};
+    }
+
+    int li = -1;
+    const std::wstring bname = path_basename(cur);
+    if (last_r.layer == Layer::Lower) {
+        li = (last_r.lower_index >= 0)
+                 ? last_r.lower_index
+                 : ((ovl->lowers().size() == 1) ? 0 : ovl->visible_lower_index(cur));
+        last_r.lower_index = li;
+        OverlayCachedMeta m;
+        m.layer = Layer::Lower;
+        m.lower_index = li;
+        m.stat = last_r.stat;
+        m.canonical_name = bname;
+        m.canonical_rel = cur;
+        ctx->meta_cache.put(cur, m);
+    }
+    if (out_resolved) *out_resolved = cur;
+    if (out_lower_index) *out_lower_index = li;
+    if (out_canonical_name) *out_canonical_name = bname;
+    return last_r;
+}
+
+static std::wstring resolve_parent_case_fs(FSP_FILE_SYSTEM *fs, const std::wstring &rel) {
+    auto *ctx = fs ? (OverlayFsContext *)fs->UserContext : nullptr;
+    if (!ctx || !ctx->has_case_sensitive_backend || rel.empty()) return rel;
+    std::wstring clean = rel;
+    std::replace(clean.begin(), clean.end(), L'/', L'\\');
+    while (!clean.empty() && clean.front() == L'\\') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == L'\\') clean.pop_back();
+    const size_t sep = clean.find_last_of(L'\\');
+    if (sep == std::wstring::npos) return clean;
+    const std::wstring parent = clean.substr(0, sep);
+    const std::wstring leaf = clean.substr(sep + 1);
+    std::wstring resolved_parent;
+    LookupResult pr = resolve_lookup_fs(fs, parent, &resolved_parent);
+    if (pr.layer == Layer::Upper || pr.layer == Layer::Lower) {
+        return resolved_parent.empty() ? leaf : (resolved_parent + L"\\" + leaf);
+    }
+    return clean;
 }
 
 static inline bool want_data_read(UINT32 granted_access) noexcept {
@@ -157,6 +386,8 @@ static inline NTSTATUS errno_to_ntstatus(int err) {
     case EPERM:   return STATUS_ACCESS_DENIED;
     case EROFS:   return STATUS_MEDIA_WRITE_PROTECTED;
     case ENOSPC:  return STATUS_DISK_FULL;
+    case ENOTDIR: return STATUS_NOT_A_DIRECTORY;
+    case EISDIR:  return STATUS_FILE_IS_A_DIRECTORY;
     case EINVAL:  return STATUS_INVALID_PARAMETER;
     case ENOTSUP:
 #if defined(EOPNOTSUPP) && EOPNOTSUPP != ENOTSUP
@@ -386,7 +617,8 @@ static NTSTATUS CbGetSecurityByName(FSP_FILE_SYSTEM *fs,
 {
     OverlayFs *ovl = get_overlay(fs);
     std::wstring rel = relative_path(fs, file_name);
-    LookupResult r = cached_lookup_fs(fs, rel);
+    std::wstring resolved_rel;
+    LookupResult r = resolve_lookup_fs(fs, rel, &resolved_rel);
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted) {
         trace_directory_callback("security-return", rel, ENOENT, static_cast<unsigned long>(STATUS_OBJECT_NAME_NOT_FOUND));
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -429,21 +661,25 @@ static NTSTATUS CbCreate(FSP_FILE_SYSTEM *fs,
     OverlayFs *ovl = get_overlay(fs);
     std::wstring rel = relative_path(fs, file_name);
 
-    // Create the file context
-    OverlayFileContext *fc = alloc_file_context(rel);
-    if (!fc) return STATUS_INSUFFICIENT_RESOURCES;
-
-    // Check if file already exists and its whiteout status
-    LookupResult r = ovl->lookup(rel);
+    // Check if file already exists (case-insensitively on CaseSensitiveSearch=0 volumes)
+    std::wstring existing_rel;
+    LookupResult r = resolve_lookup_fs(fs, rel, &existing_rel);
 
     if (r.layer == Layer::Upper || r.layer == Layer::Lower) {
         // File exists. If create_options has FILE_DELETE_ON_CLOSE or similar,
         // we handle it. But for a regular create, existing file means collision.
         // However, WinFsp Create callback is called for CREATE_NEW/CREATE_ALWAYS.
         // We'll use Overwrite (called separately) for overwrite cases.
-        free_file_context(fc);
         return STATUS_OBJECT_NAME_COLLISION;
     }
+
+    // Resolve parent directory casing so relative creates inside lowercase CWDs
+    // (e.g. WinFsp passing "\REPO\.git\index.lock") land in "repo\.git\index.lock".
+    rel = resolve_parent_case_fs(fs, rel);
+
+    // Create the file context
+    OverlayFileContext *fc = alloc_file_context(rel);
+    if (!fc) return STATUS_INSUFFICIENT_RESOURCES;
 
     // File doesn't exist (or was whiteouted) — create in upper via overlay
     if ((create_options & FILE_DIRECTORY_FILE) != 0 ||
@@ -454,6 +690,7 @@ static NTSTATUS CbCreate(FSP_FILE_SYSTEM *fs,
             return (rc == EEXIST) ? STATUS_OBJECT_NAME_COLLISION : STATUS_UNSUCCESSFUL;
         }
         invalidate_lower_cache(fs, rel, true);
+        put_dir_case((OverlayFsContext *)fs->UserContext, rel);
 
         fc->handle = nullptr;
         fc->layer = Layer::Upper;
@@ -507,10 +744,11 @@ static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
                        PVOID *p_file_context, FSP_FSCTL_FILE_INFO *file_info)
 {
     OverlayFs *ovl = get_overlay(fs);
-    std::wstring rel = relative_path(fs, file_name);
+    std::wstring raw_rel = relative_path(fs, file_name);
 
     int cached_li = -1;
-    LookupResult r = cached_lookup_fs(fs, rel, &cached_li);
+    std::wstring rel;
+    LookupResult r = resolve_lookup_fs(fs, raw_rel, &rel, &cached_li);
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
         return STATUS_OBJECT_NAME_NOT_FOUND;
     if (r.stat.is_directory && (create_options & FILE_NON_DIRECTORY_FILE))
@@ -599,6 +837,10 @@ static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
         free_file_context(fc);
         if (rc == ENOENT)
             return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (rc == ENOTDIR)
+            return STATUS_NOT_A_DIRECTORY;
+        if (rc == EISDIR)
+            return STATUS_FILE_IS_A_DIRECTORY;
         return STATUS_ACCESS_DENIED;
     }
     if (for_write && out_layer == Layer::Upper)
@@ -795,6 +1037,10 @@ static NTSTATUS CbRead(FSP_FILE_SYSTEM *fs,
     }
     if (rc != 0)
         return STATUS_IO_DEVICE_ERROR;  // rc 是 errno，不是 Win32 错误码
+    if (bytes_read == 0 && length > 0) {
+        *p_bytes_transferred = 0;
+        return STATUS_END_OF_FILE;
+    }
     *p_bytes_transferred = (ULONG)bytes_read;
     return STATUS_SUCCESS;
 }
@@ -903,26 +1149,54 @@ static NTSTATUS CbWrite(FSP_FILE_SYSTEM *fs,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS CbGetFileInfo(FSP_FILE_SYSTEM *fs,
+                              PVOID file_context,
+                              FSP_FSCTL_FILE_INFO *file_info);
+
 static NTSTATUS CbFlush(FSP_FILE_SYSTEM *fs,
                         PVOID file_context,
                         FSP_FSCTL_FILE_INFO *file_info)
 {
     OverlayFileContext *fc = (OverlayFileContext *)file_context;
-    if (!fc || !fc->handle) return STATUS_SUCCESS;
+    if (!fc) return STATUS_SUCCESS;
 
-    // Lower layer (DwarfsBackend): skip flush.
-    if (fc->layer != Layer::Upper)
+    OverlayFs *ovl = get_overlay(fs);
+    if (!fc->handle || fc->layer != Layer::Upper) {
+        if (file_info) {
+            CbGetFileInfo(fs, file_context, file_info);
+        }
         return STATUS_SUCCESS;
-
-    if (!upper_is_ntfs(fs)) {
-        OverlayFs *ovl = get_overlay(fs);
-        int frc = ovl->upper_backend()->flush(fc->handle);
-        return frc == 0 ? STATUS_SUCCESS : errno_to_ntstatus(frc);
     }
 
-    if (!FlushFileBuffers((HANDLE)fc->handle))
+    if (!upper_is_ntfs(fs)) {
+        int frc = ovl->upper_backend()->flush(fc->handle);
+        if (frc != 0 && frc != ENOTSUP)
+            return errno_to_ntstatus(frc);
+        if (file_info) {
+            FileStat st{};
+            if (ovl->upper_backend()->stat(fc->path, &st) == 0)
+                stat_to_file_info(st, file_info);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    HANDLE h = (HANDLE)fc->handle;
+    if (!FlushFileBuffers(h))
         return ntstatus_from_win32(GetLastError());
 
+    if (file_info) {
+        BY_HANDLE_FILE_INFORMATION bhfi{};
+        if (GetFileInformationByHandle(h, &bhfi)) {
+            file_info->FileAttributes = bhfi.dwFileAttributes;
+            file_info->FileSize = ((UINT64)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
+            file_info->AllocationSize = (file_info->FileSize + OVERLAYFS_ALLOCATION_UNIT - 1)
+                                        / OVERLAYFS_ALLOCATION_UNIT * OVERLAYFS_ALLOCATION_UNIT;
+            file_info->CreationTime = ((PLARGE_INTEGER)&bhfi.ftCreationTime)->QuadPart;
+            file_info->LastAccessTime = ((PLARGE_INTEGER)&bhfi.ftLastAccessTime)->QuadPart;
+            file_info->LastWriteTime = ((PLARGE_INTEGER)&bhfi.ftLastWriteTime)->QuadPart;
+            file_info->ChangeTime = file_info->LastWriteTime;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1119,9 +1393,29 @@ static NTSTATUS CbRename(FSP_FILE_SYSTEM *fs,
         return STATUS_MEDIA_WRITE_PROTECTED;
 
     OverlayFs *ovl = get_overlay(fs);
+    auto *fs_ctx = (OverlayFsContext *)fs->UserContext;
     OverlayFileContext *fc = (OverlayFileContext *)file_context;
-    std::wstring from = (fc && !fc->path.empty()) ? fc->path : relative_path(fs, file_name);
-    std::wstring to   = relative_path(fs, new_file_name);
+    std::wstring from;
+    if (fc && !fc->path.empty()) {
+        from = fc->path;
+    } else {
+        std::wstring raw_from = relative_path(fs, file_name);
+        resolve_lookup_fs(fs, raw_from, &from);
+    }
+    std::wstring to = resolve_parent_case_fs(fs, relative_path(fs, new_file_name));
+
+    if (fs_ctx && fs_ctx->has_case_sensitive_backend &&
+        _wcsicmp(from.c_str(), to.c_str()) != 0) {
+        std::wstring existing_to;
+        LookupResult tr = resolve_lookup_fs(fs, to, &existing_to);
+        if ((tr.layer == Layer::Upper || tr.layer == Layer::Lower) &&
+            existing_to != to && _wcsicmp(from.c_str(), existing_to.c_str()) != 0) {
+            if (!replace_if_exists)
+                return STATUS_OBJECT_NAME_COLLISION;
+            ovl->delete_path(existing_to);
+            invalidate_lower_cache(fs, existing_to, tr.stat.is_directory);
+        }
+    }
 
     // Handle rename across layers via overlay
     int rc = ovl->rename(from, to);
@@ -1134,6 +1428,7 @@ static NTSTATUS CbRename(FSP_FILE_SYSTEM *fs,
     const bool is_dir = (fc && fc->is_directory);
     invalidate_lower_cache(fs, from, is_dir);
     invalidate_lower_cache(fs, to, is_dir);
+    if (is_dir) put_dir_case(fs_ctx, to);
     notify_view(fs, ViewChangeKind::Subtree, from);
     notify_view(fs, ViewChangeKind::Subtree, to);
     const auto scope = is_dir ? ViewMutationScope::Subtree : ViewMutationScope::Path;
@@ -1376,7 +1671,8 @@ static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
 
     int cached_li = -1;
     std::wstring canonical_name;
-    LookupResult r = cached_lookup_fs(fs, child_rel, &cached_li, &canonical_name);
+    std::wstring resolved_child;
+    LookupResult r = resolve_lookup_fs(fs, child_rel, &resolved_child, &cached_li, &canonical_name);
     auto *fs_ctx = fs ? (OverlayFsContext *)fs->UserContext : nullptr;
     OverlayFs *ovl = fs_ctx ? fs_ctx->overlay.get() : nullptr;
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted) {
@@ -1429,6 +1725,16 @@ static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
     if (canonical_name.empty() && fs_ctx) {
         if (r.layer == Layer::Upper && fs_ctx->upper_is_ntfs && !fs_ctx->upper_root.empty()) {
             canonical_name = resolve_ntfs_exact_basename(fs_ctx->upper_root, child_rel);
+        } else if (r.layer == Layer::Upper && !fs_ctx->upper_is_ntfs && ovl) {
+            std::vector<DirEntry> entries;
+            if (ovl->readdir(fc->path, &entries) == 0) {
+                for (const auto &e : entries) {
+                    if (_wcsicmp(e.name.c_str(), file_name) == 0) {
+                        canonical_name = e.name;
+                        break;
+                    }
+                }
+            }
         } else if (r.layer == Layer::Lower) {
             const int li = cached_li >= 0 ? cached_li : r.lower_index;
             if (li >= 0 && static_cast<size_t>(li) < fs_ctx->lower_ntfs_roots.size() &&
@@ -1773,6 +2079,14 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     if (ctx->upper_is_ntfs) ctx->upper_root = upper_path;
     ctx->lower_ntfs_roots = std::move(lower_ntfs_roots);
     ctx->read_only = read_only;
+    bool any_non_ntfs_lower = false;
+    for (const auto &lr : ctx->lower_ntfs_roots) {
+        if (lr.empty()) {
+            any_non_ntfs_lower = true;
+            break;
+        }
+    }
+    ctx->has_case_sensitive_backend = (!read_only && !ctx->upper_is_ntfs) || any_non_ntfs_lower;
     fs->UserContext = ctx;
 
     // Set mount point
@@ -1815,6 +2129,10 @@ void OverlayFsDelete(FSP_FILE_SYSTEM *filesystem) {
     OverlayFsContext *ctx = (OverlayFsContext *)filesystem->UserContext;
     if (ctx) {
         ctx->meta_cache.clear();
+        {
+            std::lock_guard<std::mutex> lk(ctx->dir_case_mu);
+            ctx->dir_case_cache.clear();
+        }
         if (ctx->view_source)
             ctx->view_source->detach();
         ctx->view_source.reset();
@@ -1864,6 +2182,10 @@ void OverlayFsTrimIdleCaches(FSP_FILE_SYSTEM *filesystem, uint64_t idle_sec) {
         return;
     auto *ctx = (OverlayFsContext *)filesystem->UserContext;
     ctx->meta_cache.trim_idle_ms(idle_sec * 1000ULL);
+    {
+        std::lock_guard<std::mutex> lk(ctx->dir_case_mu);
+        ctx->dir_case_cache.trim_idle_ms(idle_sec * 1000ULL);
+    }
     if (ctx->overlay) {
         for (const auto &lower : ctx->overlay->lowers()) {
             if (lower) lower->trim_idle_caches(idle_sec);
