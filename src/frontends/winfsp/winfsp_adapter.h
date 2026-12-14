@@ -44,18 +44,29 @@ struct OverlayFileContext {
 
 /// Per-filesystem context stored in FSP_FILE_SYSTEM->UserContext
 struct OverlayFsContext {
+    explicit OverlayFsContext(bool dynamic_lower = false)
+        : dynamic_metadata(dynamic_lower),
+          meta_cache(dynamic_lower ? 0 : OverlayMetaCache::kDefaultCapacity),
+          dir_case_cache(dynamic_lower ? 0 : 8192) {}
     std::unique_ptr<OverlayFs> overlay;
     std::shared_ptr<OverlayViewSource> view_source;
     std::shared_ptr<ViewMutationDispatcher> mutation_dispatcher;
     std::wstring volume_prefix;   // Volume prefix (e.g., \foo\bar)
     std::wstring upper_root;      // 原始上层 NTFS 根路径（供 CbGetDirInfoByName O(1) 还原真实大小写）
+    std::wstring upper_root_file_name; // FileNameInfo 返回的卷内规范路径，用于校验无跨卷/联接重定向并提取精确大小写
+    DWORD upper_root_volume_serial = 0;
     std::vector<std::wstring> lower_ntfs_roots; // 每个 lower 对应的 NTFS 根路径（非 NTFS 后端为空）
     bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
+    bool query_upper_space = false; // 本地盘符路径可直接查询容量，不缓存卷根或剩余空间
     bool read_only = false;       // 只读零盘写入模式（内核 ReadOnlyVolume + 回调双重拒绝写操作）
     bool has_case_sensitive_backend = false; // 存在非 NTFS 后端时启用 CaseSensitiveSearch=0 大小写路径还原
+    const bool dynamic_metadata;
+#ifdef FASTFS_WINFSP_CREATE_DIAGNOSTICS
+    FSP_FILE_SYSTEM_OPERATION *original_operations[FspFsctlTransactKindCount]{};
+#endif
     OverlayMetaCache meta_cache;  // 共享有界 LRU 元数据缓存，按挂载实例隔离、卸载即释放
     std::mutex dir_case_mu;
-    plyfs::BoundedLruCache<std::wstring, std::wstring> dir_case_cache{8192};
+    plyfs::BoundedLruCache<std::wstring, std::wstring> dir_case_cache;
 };
 
 /// 创建 OverlayFs 并返回 WinFsp 文件系统。
