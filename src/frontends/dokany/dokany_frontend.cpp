@@ -270,7 +270,11 @@ public:
             lowers.push_back(std::move(bk));
         }
 
-        ovl_ = create_filtered_overlay(std::move(upper), std::move(lowers), config_);
+        ovl_ = create_filtered_overlay(std::move(upper), std::move(lowers), config_, cache_hints);
+        if (!ovl_) {
+            error_ = "failed to initialize submount index";
+            return EINVAL;
+        }
         {
             std::lock_guard<std::mutex> lock(view_mutex_);
             view_source_ = std::make_shared<OverlayViewSource>(ovl_.get());
