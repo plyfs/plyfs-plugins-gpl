@@ -57,6 +57,7 @@ struct OverlayFsContext {
     DWORD upper_root_volume_serial = 0;
     std::vector<std::wstring> lower_ntfs_roots; // 每个 lower 对应的 NTFS 根路径（非 NTFS 后端为空）
     bool upper_is_ntfs = true;    // false 时 upper 为非 NTFS 插件后端（不得将 FileHandle 强转为 Win32 HANDLE）
+    bool upper_is_slab = false;   // true 时 upper 为单文件日志型 SlabBackend（内置 O(1) 大小写保留与高速路径）
     bool query_upper_space = false; // 本地盘符路径可直接查询容量，不缓存卷根或剩余空间
     bool read_only = false;       // 只读零盘写入模式（内核 ReadOnlyVolume + 回调双重拒绝写操作）
     bool has_case_sensitive_backend = false; // 存在非 NTFS 后端时启用 CaseSensitiveSearch=0 大小写路径还原
@@ -67,6 +68,13 @@ struct OverlayFsContext {
     OverlayMetaCache meta_cache;  // 共享有界 LRU 元数据缓存，按挂载实例隔离、卸载即释放
     std::mutex dir_case_mu;
     plyfs::BoundedLruCache<std::wstring, std::wstring> dir_case_cache;
+    // SlabUpper-only caches (never alter NtfsBackend live-query behavior)
+    std::mutex slab_vol_mu;
+    uint64_t slab_vol_tick_ms = 0;
+    uint64_t slab_vol_total = 0;
+    uint64_t slab_vol_free = 0;
+    std::mutex slab_lower_absent_mu;
+    plyfs::BoundedLruCache<std::wstring, bool> slab_lower_absent_dirs{4096};
 };
 
 /// 创建 OverlayFs 并返回 WinFsp 文件系统。

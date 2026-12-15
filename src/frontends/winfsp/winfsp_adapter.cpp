@@ -26,6 +26,7 @@
 #include "winfsp_adapter.h"
 #include "create_profile.h"
 #include "unionfs/overlay_filters.h"
+#include "unionfs/slab_backend.h"
 #include "frontends/common/null_readonly_upper_backend.h"
 #include "vfsbridge/vfsbridge.h"
 #include "runtime/mount_plan/format_probe.h"
@@ -195,11 +196,43 @@ static bool query_handle_file_name(HANDLE h, std::wstring *out) {
 // on-disk parent spelling in one handle check. The subsequent CREATE_NEW on NTFS
 // then enforces upper case-insensitive collision atomically without re-scanning
 // ancestor directories or repeating overlay lookups.
+static bool slab_parent_absent_in_lowers(OverlayFsContext *ctx, const std::wstring &parent) {
+    if (!ctx || !ctx->overlay) return false;
+    if (!ctx->dynamic_metadata) {
+        bool cached = false;
+        {
+            std::lock_guard<std::mutex> lk(ctx->slab_lower_absent_mu);
+            if (ctx->slab_lower_absent_dirs.get(parent, &cached))
+                return cached;
+        }
+        FileStat st{};
+        bool absent = true;
+        for (const auto &lower : ctx->overlay->lowers()) {
+            if (lower->stat(parent, &st) != ENOENT) {
+                absent = false;
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctx->slab_lower_absent_mu);
+            ctx->slab_lower_absent_dirs.put(parent, absent);
+        }
+        return absent;
+    }
+    FileStat st{};
+    for (const auto &lower : ctx->overlay->lowers()) {
+        if (lower->stat(parent, &st) != ENOENT)
+            return false;
+    }
+    return true;
+}
+
 static bool try_prepare_upper_only_create(OverlayFsContext *ctx,
                                           const std::wstring &rel,
                                           std::wstring *out_canonical_rel) {
-    if (!ctx || !ctx->dynamic_metadata || !ctx->upper_is_ntfs || ctx->read_only ||
-        ctx->upper_root.empty() || ctx->upper_root_file_name.empty())
+    if (!ctx || ctx->read_only)
+        return false;
+    if (!ctx->upper_is_slab && (!ctx->dynamic_metadata || !ctx->upper_is_ntfs))
         return false;
     const size_t slash = rel.rfind(L'\\');
     if (slash == std::wstring::npos || slash == 0 || slash + 1 >= rel.size() ||
@@ -209,6 +242,29 @@ static bool try_prepare_upper_only_create(OverlayFsContext *ctx,
     const std::wstring parent = rel.substr(0, slash);
     const std::wstring leaf = rel.substr(slash + 1);
     if (leaf == L"." || leaf == L".." || is_whiteout_name(leaf) || is_internal_tmp_name(leaf))
+        return false;
+
+    if (ctx->upper_is_slab) {
+        PROFILE_CREATE(upper_only_create_probe);
+        if (!slab_parent_absent_in_lowers(ctx, parent))
+            return false;
+        Backend *upper = ctx->overlay->upper_backend();
+        std::wstring exact_parent;
+        if (!plyfs::slab_backend_exact_path(upper, parent, &exact_parent))
+            return false;
+        FileStat st{};
+        if (upper->stat(exact_parent, &st) != 0 || !st.is_directory)
+            return false;
+        const std::wstring canonical = exact_parent + L"\\" + leaf;
+        if (ctx->overlay->is_protected_path(canonical) ||
+            has_upper_whiteout(upper, exact_parent) ||
+            has_upper_whiteout(upper, canonical))
+            return false;
+        *out_canonical_rel = canonical;
+        return true;
+    }
+
+    if (ctx->upper_root.empty() || ctx->upper_root_file_name.empty())
         return false;
     const std::wstring dir = join_upper_path(ctx->upper_root, parent);
     if (dir.size() >= 240)
@@ -267,7 +323,9 @@ static bool try_prepare_upper_only_create(OverlayFsContext *ctx,
 // observed ERROR_FILE_NOT_FOUND from GetFileAttributesW(upper_path).
 // Never caches across writes or HEAD changes.
 static bool upper_only_miss_after_enoent(OverlayFsContext *ctx, const std::wstring &path) {
-    if (!ctx || !ctx->dynamic_metadata || !ctx->upper_is_ntfs || ctx->upper_root.empty())
+    if (!ctx)
+        return false;
+    if (!ctx->upper_is_slab && (!ctx->dynamic_metadata || !ctx->upper_is_ntfs))
         return false;
     const auto slash = path.rfind(L'\\');
     if (slash == std::wstring::npos || slash == 0 ||
@@ -276,6 +334,15 @@ static bool upper_only_miss_after_enoent(OverlayFsContext *ctx, const std::wstri
         return false;
 
     const std::wstring parent = path.substr(0, slash);
+    if (ctx->upper_is_slab) {
+        PROFILE_CREATE(upper_only_probe);
+        if (!slab_parent_absent_in_lowers(ctx, parent)) return false;
+        FileStat st{};
+        return ctx->overlay->upper_backend()->stat(parent, &st) == 0 && st.is_directory;
+    }
+
+    if (ctx->upper_root.empty())
+        return false;
     const std::wstring dir = join_upper_path(ctx->upper_root, parent);
     if (dir.size() >= 240)
         return false;
@@ -844,6 +911,25 @@ static NTSTATUS CbGetVolumeInfo(FSP_FILE_SYSTEM *fs,
     }
 
     PROFILE_CREATE(CbGetVolumeInfo);
+    if (ctx && ctx->upper_is_slab) {
+        const uint64_t now = GetTickCount64();
+        std::lock_guard<std::mutex> lk(ctx->slab_vol_mu);
+        if (ctx->slab_vol_tick_ms != 0 && (now - ctx->slab_vol_tick_ms) < 500ULL) {
+            volume_info->TotalSize = ctx->slab_vol_total;
+            volume_info->FreeSize  = ctx->slab_vol_free;
+            return STATUS_SUCCESS;
+        }
+        ULARGE_INTEGER total{}, free{};
+        std::wstring upper_root = ctx->overlay->upper_backend()->base_path();
+        if (!upper_root.empty() && GetDiskFreeSpaceExW(upper_root.c_str(), nullptr, &total, &free)) {
+            ctx->slab_vol_total = total.QuadPart;
+            ctx->slab_vol_free  = free.QuadPart;
+            ctx->slab_vol_tick_ms = now;
+            volume_info->TotalSize = ctx->slab_vol_total;
+            volume_info->FreeSize  = ctx->slab_vol_free;
+            return STATUS_SUCCESS;
+        }
+    }
     // Report capacity from upper layer
     ULARGE_INTEGER total, free;
     std::wstring upper_root = ctx->overlay->upper_backend()->base_path();
@@ -892,6 +978,24 @@ static NTSTATUS CbGetSecurityByName(FSP_FILE_SYSTEM *fs,
     auto *ctx = static_cast<OverlayFsContext *>(fs->UserContext);
     OverlayFs *ovl = ctx->overlay.get();
     std::wstring rel = relative_path(fs, file_name);
+    if (ctx->upper_is_slab && !ctx->read_only &&
+        !rel.empty() && rel.find(L'/') == std::wstring::npos && !is_reserved_overlay_leaf(rel)) {
+        FileStat st{};
+        Backend *upper = ovl->upper_backend();
+        if (upper->stat(rel, &st) == 0 && !has_upper_whiteout(upper, rel)) {
+            PROFILE_CREATE(upper_security_hit);
+            if (p_file_attributes)
+                *p_file_attributes = st.attributes;
+            fill_allow_all_sd(security_descriptor, p_security_descriptor_size);
+            trace_directory_callback("security-return", rel, 0, 0, 0, 0,
+                                     p_security_descriptor_size ? *p_security_descriptor_size : 0);
+            return STATUS_SUCCESS;
+        } else if (upper_only_miss_after_enoent(ctx, rel)) {
+            trace_directory_callback("security-return", rel, ENOENT,
+                                     static_cast<unsigned long>(STATUS_OBJECT_NAME_NOT_FOUND));
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
     if (ctx->dynamic_metadata && ctx->upper_is_ntfs && !ctx->read_only &&
         !ctx->upper_root.empty() && !rel.empty() &&
         rel.find(L'/') == std::wstring::npos && !is_reserved_overlay_leaf(rel)) {
@@ -1072,6 +1176,30 @@ static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
     const bool dir_needs_handle =
         for_write ||
         (granted_access & (DELETE | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
+
+    if (!for_write && (create_options & FILE_DIRECTORY_FILE) != 0 &&
+        (create_options & FILE_NON_DIRECTORY_FILE) == 0 &&
+        ctx->upper_is_slab && !ctx->read_only &&
+        raw_rel.find(L'/') == std::wstring::npos &&
+        (raw_rel.empty() || !is_reserved_overlay_leaf(raw_rel))) {
+        PROFILE_CREATE(upper_dir_open);
+        Backend *upper = ovl->upper_backend();
+        FileStat st{};
+        if (upper->stat(raw_rel, &st) == 0 && st.is_directory &&
+            (raw_rel.empty() || !has_upper_whiteout(upper, raw_rel))) {
+            OverlayFileContext *fc = alloc_file_context(raw_rel);
+            if (!fc)
+                return STATUS_INSUFFICIENT_RESOURCES;
+            PROFILE_ENTRIES(CbOpen, 1);
+            fc->handle = nullptr;
+            fc->handle_opened.store(false, std::memory_order_release);
+            fc->layer = Layer::Upper;
+            fc->is_directory = true;
+            *p_file_context = fc;
+            stat_to_file_info(st, file_info);
+            return STATUS_SUCCESS;
+        }
+    }
 
     // WinFsp opens existing NTFS upper directories (including root) repeatedly during
     // path traversal. Keep FILE_DIRECTORY_FILE gated so regular file opens never pay
@@ -1532,18 +1660,20 @@ static NTSTATUS CbWrite(FSP_FILE_SYSTEM *fs,
     if (!upper_is_ntfs(fs) || is_sparse_cow) {
         OverlayFs *ovl = get_overlay(fs);
         FileStat st{};
-        if (ovl->upper_backend()->stat(fc->path, &st) != 0)
-            return STATUS_UNSUCCESSFUL;
-        if (write_to_end_of_file)
-            offset = st.file_size;
-        if (constrained_io) {
-            if (offset >= st.file_size) {
-                *p_bytes_transferred = 0;
-                stat_to_file_info(st, file_info);
-                return STATUS_SUCCESS;
+        if (write_to_end_of_file || constrained_io) {
+            if (ovl->upper_backend()->stat(fc->path, &st) != 0)
+                return STATUS_UNSUCCESSFUL;
+            if (write_to_end_of_file)
+                offset = st.file_size;
+            if (constrained_io) {
+                if (offset >= st.file_size) {
+                    *p_bytes_transferred = 0;
+                    stat_to_file_info(st, file_info);
+                    return STATUS_SUCCESS;
+                }
+                if (offset + length > st.file_size)
+                    length = static_cast<ULONG>(st.file_size - offset);
             }
-            if (offset + length > st.file_size)
-                length = static_cast<ULONG>(st.file_size - offset);
         }
         size_t bw = 0;
         int rc = ovl->write(fc->handle, buffer, length, offset, &bw);
@@ -2153,6 +2283,13 @@ static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
         : (fc->path + L"\\" + file_name);
 
     auto *fs_ctx = fs ? (OverlayFsContext *)fs->UserContext : nullptr;
+    if (fs_ctx && fs_ctx->upper_is_slab && !fs_ctx->read_only &&
+        child_rel.find(L'/') == std::wstring::npos && !is_reserved_overlay_leaf(child_rel)) {
+        Backend *upper = fs_ctx->overlay->upper_backend();
+        if (!upper->path_exists(child_rel) && upper_only_miss_after_enoent(fs_ctx, child_rel)) {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
     if (fs_ctx && fs_ctx->dynamic_metadata && fs_ctx->upper_is_ntfs && !fs_ctx->read_only &&
         !fs_ctx->upper_root.empty() && child_rel.find(L'/') == std::wstring::npos &&
         !is_reserved_overlay_leaf(child_rel)) {
@@ -2225,6 +2362,8 @@ static NTSTATUS CbGetDirInfoByName(FSP_FILE_SYSTEM *fs,
     if (canonical_name.empty() && fs_ctx) {
         if (r.layer == Layer::Upper && fs_ctx->upper_is_ntfs && !fs_ctx->upper_root.empty()) {
             canonical_name = resolve_ntfs_exact_basename(fs_ctx->upper_root, child_rel);
+        } else if (r.layer == Layer::Upper && fs_ctx->upper_is_slab && ovl) {
+            plyfs::slab_backend_exact_path(ovl->upper_backend(), child_rel, nullptr, &canonical_name);
         } else if (r.layer == Layer::Upper && !fs_ctx->upper_is_ntfs && ovl) {
             std::vector<DirEntry> entries;
             if (ovl->readdir(fc->path, &entries) == 0) {
@@ -2545,8 +2684,13 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     vp.VolumeSerialNumber       = 0;
     // HEAD can move outside this mount. Use the backend's versioned metadata
     // rather than retaining a path-only result in the driver or the frontend.
-    const UINT32 meta_timeout_ms = dynamic_lower ? 0 : static_cast<UINT32>(read_overlay_env_u64(
+    const bool is_slab_upper = !read_only && (effective_upper == "slab");
+    const UINT32 default_meta_timeout_ms = dynamic_lower ? 0 : static_cast<UINT32>(read_overlay_env_u64(
         L"PLYFS_WINFSP_META_TIMEOUT_MS", read_only ? 30000ULL : 1000ULL, 3600000ULL));
+    const UINT32 meta_timeout_ms = is_slab_upper
+        ? static_cast<UINT32>(read_overlay_env_u64(
+              L"PLYFS_WINFSP_SLAB_META_TIMEOUT_MS", default_meta_timeout_ms, 3600000ULL))
+        : default_meta_timeout_ms;
     vp.FileInfoTimeout          = meta_timeout_ms;
     vp.DirInfoTimeout           = meta_timeout_ms;   // 目录与元数据内核缓存（只读卷默认 30s，读写卷默认 1s）
     vp.CaseSensitiveSearch      = 0;
@@ -2554,9 +2698,10 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     vp.UnicodeOnDisk            = 1;
     vp.PersistentAcls           = 0;
     vp.PostCleanupWhenModifiedOnly = 1;
+    vp.PostDispositionWhenNecessaryOnly = is_slab_upper ? 1 : 0;
     vp.PassQueryDirectoryPattern  = 0;    // 通配符枚举返回全量条目；单文件名查询走 GetDirInfoByName O(1)
     vp.PassQueryDirectoryFileName = 1;
-    vp.FlushAndPurgeOnCleanup   = read_only ? 0 : 1;
+    vp.FlushAndPurgeOnCleanup   = (read_only || is_slab_upper) ? 0 : 1;
     vp.UmFileContextIsUserContext2 = 1;
     vp.ReadOnlyVolume           = read_only ? 1 : 0;
 
@@ -2582,25 +2727,28 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
     ctx->view_source = std::make_shared<OverlayViewSource>(ctx->overlay.get());
     ctx->volume_prefix = volume_prefix;
     ctx->upper_is_ntfs = !read_only && (effective_upper == "ntfs");
-    if (ctx->upper_is_ntfs) {
+    ctx->upper_is_slab = !read_only && (effective_upper == "slab");
+    if (ctx->upper_is_ntfs || ctx->upper_is_slab) {
         ctx->upper_root = upper_path;
         // Keep relative, UNC, extended and mapped paths on the volume-root path.
         const auto base = ctx->overlay->upper_backend()->base_path();
         ctx->query_upper_space = base.size() >= 3 && base.size() < MAX_PATH &&
             base[1] == L':' && (base[2] == L'\\' || base[2] == L'/') &&
             GetDriveTypeW(base.substr(0, 3).c_str()) == DRIVE_FIXED;
-        HANDLE h_root = CreateFileW(upper_path.c_str(), FILE_READ_ATTRIBUTES,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (h_root != INVALID_HANDLE_VALUE) {
-            BY_HANDLE_FILE_INFORMATION bhfi{};
-            std::wstring vol_name;
-            if (GetFileInformationByHandle(h_root, &bhfi) &&
-                query_handle_file_name(h_root, &vol_name)) {
-                ctx->upper_root_volume_serial = bhfi.dwVolumeSerialNumber;
-                ctx->upper_root_file_name = std::move(vol_name);
+        if (ctx->upper_is_ntfs) {
+            HANDLE h_root = CreateFileW(upper_path.c_str(), FILE_READ_ATTRIBUTES,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (h_root != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION bhfi{};
+                std::wstring vol_name;
+                if (GetFileInformationByHandle(h_root, &bhfi) &&
+                    query_handle_file_name(h_root, &vol_name)) {
+                    ctx->upper_root_volume_serial = bhfi.dwVolumeSerialNumber;
+                    ctx->upper_root_file_name = std::move(vol_name);
+                }
+                CloseHandle(h_root);
             }
-            CloseHandle(h_root);
         }
     }
     ctx->lower_ntfs_roots = std::move(lower_ntfs_roots);
@@ -2612,7 +2760,8 @@ NTSTATUS OverlayFsCreateWithUpperBackend(
             break;
         }
     }
-    ctx->has_case_sensitive_backend = (!read_only && !ctx->upper_is_ntfs) || any_non_ntfs_lower;
+    ctx->has_case_sensitive_backend =
+        (!read_only && !ctx->upper_is_ntfs && !ctx->upper_is_slab) || any_non_ntfs_lower;
     fs->UserContext = ctx;
 #ifdef FASTFS_WINFSP_CREATE_DIAGNOSTICS
     create_profile::install(fs, ctx);
