@@ -597,6 +597,54 @@ static std::wstring resolve_parent_case_fs(FSP_FILE_SYSTEM *fs, const std::wstri
     return clean;
 }
 
+/// Resolve the canonical on-backend spelling of an existing file/dir before copy-up,
+/// deletion, or mutation notification. Prevents WinFsp CaseSensitiveSearch=0 uppercased
+/// paths (e.g. `src\APP.PY` matching `GitBackend`'s icase_map) from landing in SlabUpper
+/// or FSMonitor notifications with corrupted casing.
+static std::wstring resolve_exact_existing_case_fs(FSP_FILE_SYSTEM *fs,
+                                                   const std::wstring &rel,
+                                                   Layer layer) {
+    auto *ctx = fs ? static_cast<OverlayFsContext *>(fs->UserContext) : nullptr;
+    if (!ctx || !ctx->overlay || rel.empty()) return rel;
+    if (layer == Layer::Upper && ctx->upper_is_slab) {
+        std::wstring exact;
+        if (plyfs::slab_backend_exact_path(ctx->overlay->upper_backend(), rel, &exact) && !exact.empty()) {
+            return exact;
+        }
+        return rel;
+    }
+    if (layer == Layer::Lower) {
+        std::wstring clean = rel;
+        std::replace(clean.begin(), clean.end(), L'/', L'\\');
+        while (!clean.empty() && clean.front() == L'\\') clean.erase(clean.begin());
+        while (!clean.empty() && clean.back() == L'\\') clean.pop_back();
+        if (clean.empty()) return rel;
+        std::wstring cur;
+        size_t pos = 0;
+        while (pos < clean.size()) {
+            size_t next = clean.find(L'\\', pos);
+            const std::wstring part = (next == std::wstring::npos)
+                ? clean.substr(pos)
+                : clean.substr(pos, next - pos);
+            std::vector<DirEntry> entries;
+            if (ctx->overlay->readdir(cur, &entries) != 0) return rel;
+            const DirEntry *match = nullptr;
+            for (const auto &entry : entries) {
+                if (_wcsicmp(entry.name.c_str(), part.c_str()) != 0) continue;
+                if (!match || entry.name == part) match = &entry;
+                if (entry.name == part) break;
+            }
+            if (!match) return rel;
+            if (!cur.empty()) cur += L'\\';
+            cur += match->name;
+            if (next == std::wstring::npos) break;
+            pos = next + 1;
+        }
+        return cur.empty() ? rel : cur;
+    }
+    return rel;
+}
+
 static inline bool want_data_read(UINT32 granted_access) noexcept {
     return (granted_access & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL |
                               MAXIMUM_ALLOWED | FILE_EXECUTE)) != 0;
@@ -1305,6 +1353,14 @@ static NTSTATUS CbOpen(FSP_FILE_SYSTEM *fs,
     if (is_readonly(fs) && (for_write || (granted_access & DELETE) != 0))
         return STATUS_MEDIA_WRITE_PROTECTED;
 
+    // Canonicalize spelling before copy-up / delete / slab-upper open so WinFsp
+    // uppercased paths never pollute SlabUpper node names or FSMonitor notifications.
+    if (r.layer == Layer::Upper && ctx->upper_is_slab) {
+        rel = resolve_exact_existing_case_fs(fs, rel, Layer::Upper);
+    } else if (r.layer == Layer::Lower && (for_write || (granted_access & DELETE) != 0)) {
+        rel = resolve_exact_existing_case_fs(fs, rel, Layer::Lower);
+    }
+
     if (for_write)
         notify_view(fs, ViewChangeKind::Path, rel);
 
@@ -1860,6 +1916,10 @@ static NTSTATUS ensure_upper_for_mutation(FSP_FILE_SYSTEM *fs, OverlayFileContex
     if (fc->layer == Layer::Upper &&
         (!need_handle || (fc->handle != nullptr && fc->opened_for_write))) {
         return STATUS_SUCCESS;
+    }
+
+    if (fc->layer == Layer::Lower) {
+        fc->path = resolve_exact_existing_case_fs(fs, fc->path, Layer::Lower);
     }
 
     FileHandle new_h = nullptr;
