@@ -2016,7 +2016,14 @@ static NTSTATUS CbSetFileSize(FSP_FILE_SYSTEM *fs,
 
     if (!upper_is_ntfs(fs)) {
         OverlayFs *ovl = get_overlay(fs);
-        if (!set_allocation_size) {
+        bool should_truncate = !set_allocation_size;
+        if (set_allocation_size) {
+            FileStat cur_st{};
+            if (ovl->upper_backend()->stat(fc->path, &cur_st) == 0 && new_size < cur_st.file_size) {
+                should_truncate = true;
+            }
+        }
+        if (should_truncate) {
             int trc = ovl->upper_backend()->truncate(fc->path, new_size);
             if (trc != 0 && trc != ENOTSUP)
                 return errno_to_ntstatus(trc);
